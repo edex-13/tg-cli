@@ -1,0 +1,88 @@
+# =========================
+# Rust
+# =========================
+/target
+Cargo.lock
+
+# ^ Quita Cargo.lock si es una aplicación CLI.
+# Déjalo si quieres builds reproducibles.
+# Para librerías normalmente NO se sube.
+
+# =========================
+# IDEs
+# =========================
+
+# VSCode
+.vscode/
+
+# JetBrains
+.idea/
+*.iml
+
+# Visual Studio
+.vs/
+
+# =========================
+# OS
+# =========================
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# macOS
+.DS_Store
+
+# =========================
+# Logs
+# =========================
+*.log
+
+# =========================
+# Environment
+# =========================
+.env
+.env.local
+.env.*.local
+
+# =========================
+# Config local del CLI
+# =========================
+.tg/
+config.local.toml
+
+# =========================
+# Temp
+# =========================
+tmp/
+temp/
+*.tmp
+
+# =========================
+# Coverage / Testing
+# =========================
+coverage/
+tarpaulin-report.html
+
+# =========================
+# Build binaries
+# =========================
+*.exe
+*.pdb
+
+# =========================
+# Backup files
+# =========================
+*.bak
+*.old
+*.orig
+
+# =========================
+# Generated cache
+# =========================
+.cache/
+
+# =========================
+# Optional workspace files
+# =========================
+*.code-workspace
