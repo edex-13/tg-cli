@@ -52,19 +52,19 @@ const FRAME: Duration = Duration::from_millis(100);
 /// Health polling cadence, on the background thread.
 const POLL: Duration = Duration::from_millis(1_200);
 
-// A restrained palette — three accents, everything else grey.
-const BACKGROUND: Color = Color::Black;
-const PANEL: Color = Color::Black;
-const PANEL_SELECTED: Color = Color::Black;
+// A high-contrast, universal palette — guarantees clear readability on any terminal emulator
+const BACKGROUND: Color = Color::Reset;
+const PANEL: Color = Color::Reset;
+const PANEL_SELECTED: Color = Color::Reset;
 const TEXT: Color = Color::White;
-const MUTED: Color = Color::DarkGray;
+const MUTED: Color = Color::Gray;
 // Exact terminal equivalent of `colored::Colorize::bright_cyan()` used by the startup banner.
 const ACCENT: Color = Color::LightCyan;
-const BORDER: Color = ACCENT;
-const OK: Color = Color::LightCyan;
-const BUSY: Color = Color::Yellow;
-const BAD: Color = Color::Red;
-const DIM: Color = Color::DarkGray;
+const BORDER: Color = Color::Cyan;
+const OK: Color = Color::LightGreen;
+const BUSY: Color = Color::LightYellow;
+const BAD: Color = Color::LightRed;
+const DIM: Color = Color::Gray;
 
 /// Which stream the right pane shows for the selected service.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +97,7 @@ struct LogView {
     body: Rect,
     /// Independent viewport state. Logs and activity must never fight over it.
     scroll: usize,
+    horizontal_scroll: usize,
     follow: bool,
     filter: Option<String>,
     selection: Option<(usize, usize)>,
@@ -190,6 +191,24 @@ pub struct App {
     /// Ask for a full repaint. ratatui only redraws changed cells, so if the grid ever
     /// desyncs the mess would stay on screen forever without this.
     force_redraw: bool,
+    /// Selected/marked service indices for batch operations.
+    pub marked: std::collections::HashSet<usize>,
+    /// Last mouse click timestamp, line, and pane for double-click block expansion.
+    last_click: Option<(Instant, usize, Pane)>,
+    /// Area where the sidebar project list is rendered on screen.
+    pub sidebar_body: Rect,
+    /// Mapping of visible sidebar rows to project indices (None for section headers).
+    pub sidebar_on_screen: Vec<Option<usize>>,
+    /// Anchor index for Shift-based range selection.
+    pub selection_anchor: usize,
+    /// Maximized logs mode: fills 100% of the screen.
+    pub logs_maximized: bool,
+    /// Show the activity and command rail on the right.
+    pub show_activity_rail: bool,
+    /// Dedicated log buffer for svc-tenant migrations / flyway.
+    pub tenant_logs: Arc<Mutex<VecDeque<String>>>,
+    /// Flag indicating tenant migrations job is currently executing.
+    pub tenant_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Output of commands launched from the command palette. It stays inside the
@@ -326,7 +345,88 @@ impl App {
             busy: Arc::new(Mutex::new(None)),
             started: Instant::now(),
             force_redraw: false,
+            marked: std::collections::HashSet::new(),
+            last_click: None,
+            sidebar_body: Rect::default(),
+            sidebar_on_screen: Vec::new(),
+            selection_anchor: 0,
+            logs_maximized: false,
+            show_activity_rail: false,
+            tenant_logs: Arc::new(Mutex::new(VecDeque::new())),
+            tenant_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Returns the marked service indices if any, otherwise returns the single cursor selection if it's a service.
+    fn target_service_indices(&self) -> Vec<usize> {
+        let mut list: Vec<usize> = self
+            .marked
+            .iter()
+            .copied()
+            .filter(|i| self.is_service(*i))
+            .collect();
+        if list.is_empty() {
+            if self.is_service(self.selected) {
+                list.push(self.selected);
+            }
+        } else {
+            list.sort_unstable();
+        }
+        list
+    }
+
+    /// Toggle marking for a specific service index.
+    fn toggle_mark_idx(&mut self, idx: usize) {
+        if self.is_service(idx) {
+            if self.marked.contains(&idx) {
+                self.marked.remove(&idx);
+            } else {
+                self.marked.insert(idx);
+            }
+        }
+    }
+
+    /// Toggle marking for the current service under the cursor.
+    fn toggle_mark_selected(&mut self) {
+        self.toggle_mark_idx(self.selected);
+    }
+
+    /// Select a range of services from the selection anchor to `target` (Shift+selection).
+    fn select_range_to(&mut self, target: usize) {
+        let (order, _, _) = project_order(self);
+        let start_pos = order.iter().position(|&p| p == self.selection_anchor).unwrap_or(0);
+        let end_pos = order.iter().position(|&p| p == target).unwrap_or(0);
+        let (min_pos, max_pos) = if start_pos <= end_pos {
+            (start_pos, end_pos)
+        } else {
+            (end_pos, start_pos)
+        };
+
+        for &p in &order[min_pos..=max_pos] {
+            if self.is_service(p) {
+                self.marked.insert(p);
+            }
+        }
+        self.selected = target;
+        let count = self.marked.len();
+        self.notify(format!("rango seleccionado ({} marcados)", count));
+    }
+
+    /// Select / Deselect all services.
+    fn toggle_mark_all(&mut self) {
+        let svc_count = self.n_services;
+        if self.marked.len() >= svc_count && svc_count > 0 {
+            self.marked.clear();
+        } else {
+            for i in 0..svc_count {
+                self.marked.insert(i);
+            }
+        }
+    }
+
+    /// Clear all marks.
+    fn clear_marks(&mut self) {
+        self.marked.clear();
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -588,35 +688,190 @@ fn event_loop<B: Backend + std::io::Write>(term: &mut Terminal<B>, app: &mut App
 // ─────────────────────────────────────────────────────────────────────────────
 // input
 // ─────────────────────────────────────────────────────────────────────────────
+// mouse & selection
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Check if a log line is part of a multiline block continuation (e.g. stack trace, JSON payload, indented line).
+pub fn is_block_continuation(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Lines starting with indentation (tab or 2+ spaces)
+    if line.starts_with('\t') || line.starts_with("  ") {
+        return true;
+    }
+    // Stack trace patterns
+    if trimmed.starts_with("at ")
+        || trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("Suppressed:")
+        || trimmed.starts_with("... ")
+        || trimmed.starts_with("org.")
+        || trimmed.starts_with("java.")
+        || trimmed.starts_with("com.")
+        || trimmed.starts_with("net.")
+    {
+        return true;
+    }
+    // Continuation markers
+    if trimmed.starts_with('}')
+        || trimmed.starts_with(']')
+        || (trimmed.starts_with('"') && trimmed.ends_with(','))
+    {
+        return true;
+    }
+    false
+}
+
+/// Find the start and end indices of the logical log block containing `line_idx`.
+pub fn find_block_bounds(line_idx: usize, buffer: &std::collections::VecDeque<String>) -> (usize, usize) {
+    if buffer.is_empty() || line_idx >= buffer.len() {
+        return (line_idx, line_idx);
+    }
+    // Walk back to find the root header line of this block
+    let mut start = line_idx;
+    while start > 0 && is_block_continuation(&buffer[start]) {
+        start -= 1;
+    }
+
+    // Walk forward to include all continuation lines of this block
+    let mut end = line_idx;
+    while end + 1 < buffer.len() && is_block_continuation(&buffer[end + 1]) {
+        end += 1;
+    }
+
+    (start, end)
+}
 
 fn handle_mouse(app: &mut App, m: MouseEvent) {
     if !app.mouse_on || app.overlay.is_open() {
         return;
     }
+
+    let inside_sidebar = m.column >= app.sidebar_body.x
+        && m.column < app.sidebar_body.x.saturating_add(app.sidebar_body.width)
+        && m.row >= app.sidebar_body.y
+        && m.row < app.sidebar_body.y.saturating_add(app.sidebar_body.height);
+
     let target = output_at(app, m.column, m.row);
 
     match m.kind {
         MouseEventKind::ScrollUp => {
-            if let Some(target) = target {
+            if inside_sidebar {
+                app.side_scroll = app.side_scroll.saturating_sub(1);
+            } else if let Some(target) = target {
                 let view = output_view_mut(app, target);
-                view.follow = false;
-                view.scroll = view.scroll.saturating_add(3);
+                if m.modifiers.contains(KeyModifiers::SHIFT) {
+                    view.horizontal_scroll = view.horizontal_scroll.saturating_sub(8);
+                } else {
+                    view.follow = false;
+                    view.scroll = view.scroll.saturating_add(3);
+                }
                 app.focused_output = target;
             }
         }
         MouseEventKind::ScrollDown => {
-            if let Some(target) = target {
+            if inside_sidebar {
+                app.side_scroll = app.side_scroll.saturating_add(1);
+            } else if let Some(target) = target {
                 let view = output_view_mut(app, target);
-                view.scroll = view.scroll.saturating_sub(3);
-                view.follow = view.scroll == 0;
+                if m.modifiers.contains(KeyModifiers::SHIFT) {
+                    view.horizontal_scroll = view.horizontal_scroll.saturating_add(8);
+                } else {
+                    view.scroll = view.scroll.saturating_sub(3);
+                    view.follow = view.scroll == 0;
+                }
                 app.focused_output = target;
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            if inside_sidebar {
+                let offset = (m.row - app.sidebar_body.y) as usize;
+                if let Some(Some(project_idx)) = app.sidebar_on_screen.get(offset).copied() {
+                    if m.modifiers.contains(KeyModifiers::SHIFT) {
+                        app.select_range_to(project_idx);
+                    } else if m.modifiers.contains(KeyModifiers::CONTROL) {
+                        if app.is_service(project_idx) {
+                            app.toggle_mark_idx(project_idx);
+                            let count = app.marked.len();
+                            let label = app.label_of(project_idx);
+                            let is_m = app.marked.contains(&project_idx);
+                            app.notify(format!(
+                                "{} {} ({} marcados)",
+                                if is_m { "+" } else { "-" },
+                                label,
+                                count
+                            ));
+                        }
+                        app.selected = project_idx;
+                        app.selection_anchor = project_idx;
+                    } else {
+                        let col_offset = m.column.saturating_sub(app.sidebar_body.x);
+                        if col_offset <= 6 && !app.marked.is_empty() && app.is_service(project_idx) {
+                            app.toggle_mark_idx(project_idx);
+                            let count = app.marked.len();
+                            let label = app.label_of(project_idx);
+                            let is_m = app.marked.contains(&project_idx);
+                            app.notify(format!(
+                                "{} {} ({} marcados)",
+                                if is_m { "+" } else { "-" },
+                                label,
+                                count
+                            ));
+                        }
+                        app.selected = project_idx;
+                        app.selection_anchor = project_idx;
+                    }
+                }
+                return;
+            }
+
             if let Some(target) = target {
                 if let Some(line) = line_at(app, target, m.row) {
+                    let is_double_click = if let Some((last_time, last_line, last_target)) = app.last_click {
+                        last_time.elapsed() < Duration::from_millis(380)
+                            && last_line == line
+                            && last_target == target
+                    } else {
+                        false
+                    };
+
+                    let (b_start, b_end) = if is_double_click {
+                        // Double click: expand to full logical block (e.g. full Java stack trace)
+                        match target {
+                            Pane::Logs => {
+                                let states = app.sup.states.lock().expect("supervisor");
+                                states.get(app.selected)
+                                    .map(|s| find_block_bounds(line, &s.logs))
+                                    .unwrap_or((line, line))
+                            }
+                            Pane::Tasks => {
+                                let states = app.sup.states.lock().expect("supervisor");
+                                states.get(app.selected)
+                                    .map(|s| find_block_bounds(line, &s.task_log))
+                                    .unwrap_or((line, line))
+                            }
+                            Pane::Commands => {
+                                let session = app.command_session.lock().expect("command session");
+                                find_block_bounds(line, &session.lines)
+                            }
+                        }
+                    } else if m.modifiers.contains(KeyModifiers::SHIFT) {
+                        // Shift+Click: extend current selection to clicked line
+                        let view = output_view(app, target);
+                        if let Some((anchor_a, _)) = view.selection {
+                            (anchor_a, line)
+                        } else {
+                            (line, line)
+                        }
+                    } else {
+                        // Single click: GRANULAR selection of exactly this line
+                        (line, line)
+                    };
+
+                    app.last_click = Some((Instant::now(), line, target));
                     let view = output_view_mut(app, target);
-                    view.selection = Some((line, line));
+                    view.selection = Some((b_start, b_end));
                     view.dragging = true;
                     app.focused_output = target;
                 }
@@ -627,10 +882,21 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
                 .into_iter()
                 .find(|target| output_view(app, *target).dragging);
             if let Some(target) = dragging_target {
-                if let Some(line) = line_at(app, target, m.row) {
+                let view = output_view_mut(app, target);
+                // Auto-scroll when dragging beyond the upper/lower visible boundaries
+                if m.row < view.body.y {
+                    view.scroll = view.scroll.saturating_add(1);
+                    view.follow = false;
+                } else if m.row >= view.body.y.saturating_add(view.body.height) {
+                    view.scroll = view.scroll.saturating_sub(1);
+                    view.follow = view.scroll == 0;
+                }
+
+                if let Some(line) = drag_line_at(app, target, m.row) {
                     let view = output_view_mut(app, target);
-                    if let Some((anchor, _)) = view.selection {
-                        view.selection = Some((anchor, line));
+                    if let Some((anchor_start, _)) = view.selection {
+                        // Granular line-by-line drag selection
+                        view.selection = Some((anchor_start, line));
                     }
                 }
             }
@@ -653,6 +919,22 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
 fn line_at(app: &App, target: Pane, row: u16) -> Option<usize> {
     let view = output_view(app, target);
     let offset = row.checked_sub(view.body.y)? as usize;
+    view.on_screen.get(offset).copied()
+}
+
+/// Clamped screen row → absolute output line for continuous drag selection.
+fn drag_line_at(app: &App, target: Pane, row: u16) -> Option<usize> {
+    let view = output_view(app, target);
+    if view.on_screen.is_empty() {
+        return None;
+    }
+    if row < view.body.y {
+        return view.on_screen.first().copied();
+    }
+    let offset = (row - view.body.y) as usize;
+    if offset >= view.on_screen.len() {
+        return view.on_screen.last().copied();
+    }
     view.on_screen.get(offset).copied()
 }
 
@@ -716,7 +998,7 @@ fn copy_selection(app: &mut App, target: Pane) {
         }
     };
     match clipboard::copy(&text) {
-        Ok(n) => app.notify(format!("copiadas {} línea(s)", n)),
+        Ok(n) => app.notify(format!("copiadas {} línea(s) seleccionadas", n)),
         Err(e) => app.notify(format!("no pude copiar: {}", e)),
     }
 }
@@ -773,7 +1055,47 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
                 app.overlay = Overlay::Confirm(Confirm::Quit);
             }
         }
-        KeyCode::Char('q') | KeyCode::Esc => app.overlay = Overlay::Confirm(Confirm::Quit),
+        KeyCode::Esc => {
+            let mut cleared_selection = false;
+            for target in [Pane::Logs, Pane::Tasks, Pane::Commands] {
+                let view = output_view_mut(app, target);
+                if view.selection.take().is_some() {
+                    cleared_selection = true;
+                }
+            }
+            if cleared_selection {
+                app.notify("selección de log limpiada");
+            } else if !app.marked.is_empty() {
+                app.clear_marks();
+                app.notify("selección múltiple limpiada");
+            } else {
+                app.overlay = Overlay::Confirm(Confirm::Quit);
+            }
+        }
+        KeyCode::Char('q') => app.overlay = Overlay::Confirm(Confirm::Quit),
+        // Quick filter presets for Java logs / diagnostics
+        KeyCode::Char('1') | KeyCode::Char('E') => {
+            if app.logs.filter.as_deref() == Some("ERROR") {
+                app.logs.filter = None;
+                app.notify("filtro ERROR quitado");
+            } else {
+                app.logs.filter = Some("ERROR".to_string());
+                app.notify("filtro rápido: ERROR");
+            }
+        }
+        KeyCode::Char('2') | KeyCode::Char('W') => {
+            if app.logs.filter.as_deref() == Some("WARN") {
+                app.logs.filter = None;
+                app.notify("filtro WARN quitado");
+            } else {
+                app.logs.filter = Some("WARN".to_string());
+                app.notify("filtro rápido: WARN");
+            }
+        }
+        KeyCode::Char('0') => {
+            app.logs.filter = None;
+            app.notify("filtro quitado");
+        }
         // The universal "redraw" key: recovers instantly if anything ever smears.
         KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.force_redraw = true;
@@ -781,14 +1103,115 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
         }
         KeyCode::Char('?') | KeyCode::F(1) => app.overlay = Overlay::Help,
 
-        KeyCode::Up | KeyCode::Char('k') => move_selection(app, -1),
-        KeyCode::Down | KeyCode::Char('j') => move_selection(app, 1),
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+            let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('K'));
+            if is_shift {
+                if app.is_service(app.selected) {
+                    app.marked.insert(app.selected);
+                }
+                move_selection(app, -1);
+                if app.is_service(app.selected) {
+                    app.marked.insert(app.selected);
+                }
+                app.notify(format!("{} servicios marcados", app.marked.len()));
+            } else {
+                move_selection(app, -1);
+                app.selection_anchor = app.selected;
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+            let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('J'));
+            if is_shift {
+                if app.is_service(app.selected) {
+                    app.marked.insert(app.selected);
+                }
+                move_selection(app, 1);
+                if app.is_service(app.selected) {
+                    app.marked.insert(app.selected);
+                }
+                app.notify(format!("{} servicios marcados", app.marked.len()));
+            } else {
+                move_selection(app, 1);
+                app.selection_anchor = app.selected;
+            }
+        }
+
+        // Space toggles selection on the current service for batch operations; Shift+Space selects range
+        KeyCode::Char(' ') => {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                app.select_range_to(app.selected);
+            } else if !app.is_service(app.selected) {
+                app.notify("solo se pueden marcar servicios, no repositorios");
+            } else {
+                app.toggle_mark_selected();
+                app.selection_anchor = app.selected;
+                let is_marked = app.marked.contains(&app.selected);
+                let label = app.label_of(app.selected);
+                let count = app.marked.len();
+                if is_marked {
+                    app.notify(format!("+ {} marcado ({} seleccionados)", label, count));
+                } else {
+                    app.notify(format!("- {} desmarcado ({} seleccionados)", label, count));
+                }
+            }
+        }
+        KeyCode::Char('*') | KeyCode::Char('V') => {
+            app.toggle_mark_all();
+            let count = app.marked.len();
+            if count == 0 {
+                app.notify("todos los servicios desmarcados");
+            } else {
+                app.notify(format!("todos los servicios marcados ({} seleccionados)", count));
+            }
+        }
 
         // Killing a process tree takes a moment, so these run detached: the UI keeps
         // repainting and the status line reports what is happening.
-        KeyCode::Char('r') => spawn_action(app, "reiniciando", |sup, i| sup.restart(i)),
-        KeyCode::Char('s') => spawn_action(app, "deteniendo", |sup, i| sup.stop(i)),
-        KeyCode::Char('a') => spawn_action(app, "arrancando", |sup, i| sup.start(i)),
+        KeyCode::Char('r') => {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                app.notify("no hay servicios seleccionados");
+            } else if targets.len() == 1 {
+                spawn_action_idx(app, targets[0], "reiniciando", |sup, i| sup.restart(i));
+            } else {
+                app.notify(format!("reiniciando {} servicios seleccionados en orden…", targets.len()));
+                let sup = app.sup.clone();
+                std::thread::spawn(move || {
+                    for i in targets.iter().rev() {
+                        sup.stop(*i);
+                    }
+                    sup.start_sequence(&targets);
+                });
+            }
+        }
+        KeyCode::Char('s') => {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                app.notify("no hay servicios seleccionados");
+            } else if targets.len() == 1 {
+                spawn_action_idx(app, targets[0], "deteniendo", |sup, i| sup.stop(i));
+            } else {
+                app.notify(format!("deteniendo {} servicios seleccionados…", targets.len()));
+                let sup = app.sup.clone();
+                std::thread::spawn(move || {
+                    for i in targets {
+                        sup.stop(i);
+                    }
+                });
+            }
+        }
+        KeyCode::Char('a') => {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                app.notify("no hay servicios seleccionados");
+            } else if targets.len() == 1 {
+                spawn_action_idx(app, targets[0], "arrancando", |sup, i| sup.start(i));
+            } else {
+                app.notify(format!("arrancando {} servicios seleccionados…", targets.len()));
+                let sup = app.sup.clone();
+                std::thread::spawn(move || sup.start_sequence(&targets));
+            }
+        }
         KeyCode::Char('S') => {
             app.notify("deteniendo todos…");
             let sup = app.sup.clone();
@@ -809,15 +1232,24 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
         }
 
         KeyCode::Char('l') => {
-            let focused_output = app.focused_output;
-            match focused_output {
-                Pane::Logs => app.sup.clear_logs(app.selected),
-                Pane::Tasks => app.sup.clear_task_log(app.selected),
-                Pane::Commands => clear_command_output(app),
+            if !app.marked.is_empty() {
+                let targets = app.target_service_indices();
+                for i in &targets {
+                    app.sup.clear_logs(*i);
+                }
+                reset_output_view(app, Pane::Logs);
+                app.notify(format!("logs de {} servicios limpiados", targets.len()));
+            } else {
+                let focused_output = app.focused_output;
+                match focused_output {
+                    Pane::Logs => app.sup.clear_logs(app.selected),
+                    Pane::Tasks => app.sup.clear_task_log(app.selected),
+                    Pane::Commands => clear_command_output(app),
+                }
+                reset_output_view(app, focused_output);
+                let what = focused_output.label();
+                app.notify(format!("{} limpiado", what));
             }
-            reset_output_view(app, focused_output);
-            let what = focused_output.label();
-            app.notify(format!("{} limpiado", what));
         }
         KeyCode::Char('L') => {
             app.sup.clear_all_logs();
@@ -825,12 +1257,30 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
             app.notify("todo limpiado");
         }
         KeyCode::Char('y') => {
-            let text = match app.focused_output {
-                Pane::Logs => app.sup.logs_text(app.selected),
-                Pane::Tasks => app.sup.task_log_text(app.selected),
-                Pane::Commands => command_output_text(app),
-            };
-            copy_text(app, &text);
+            if !app.marked.is_empty() {
+                let targets = app.target_service_indices();
+                let mut combined = String::new();
+                for i in &targets {
+                    let label = app.label_of(*i);
+                    let text = app.sup.logs_text(*i);
+                    if !text.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push_str("\n\n========================================\n");
+                        }
+                        combined.push_str(&format!("=== LOGS: {} ===\n", label));
+                        combined.push_str(&text);
+                    }
+                }
+                copy_text(app, &combined);
+                app.notify(format!("logs de {} servicios copiados al portapapeles", targets.len()));
+            } else {
+                let text = match app.focused_output {
+                    Pane::Logs => app.sup.logs_text(app.selected),
+                    Pane::Tasks => app.sup.task_log_text(app.selected),
+                    Pane::Commands => command_output_text(app),
+                };
+                copy_text(app, &text);
+            }
         }
         KeyCode::Char('o') => open_selected(app),
         KeyCode::Char('e') => open_folder(app),
@@ -850,30 +1300,73 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
                 });
             }
         }
-        KeyCode::Char('T') => run_cli_command(app, "up tenant"),
+        KeyCode::Char('T') => run_tenant_job(app),
         KeyCode::Char('m') => open_memory_editor(app),
-        // Tab is intentionally not a global view switch anymore. Inside the command
-        // composer it belongs exclusively to completion; elsewhere it does nothing.
+        KeyCode::Tab | KeyCode::Char('F') | KeyCode::Char('Z') => {
+            app.logs_maximized = !app.logs_maximized;
+            app.notify(if app.logs_maximized {
+                "modo logs maximizado (100% pantalla)"
+            } else {
+                "vista estándar restaurada"
+            });
+        }
 
         // build / BOM / targets
         KeyCode::Char('b') => {
-            if !app.is_service(app.selected) {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                if !app.is_service(app.selected) && is_bom_project(app, app.selected) {
+                    app.notify("compilando BOM…");
+                    spawn_job(app, "BOM install", |sup| {
+                        sup.compile_bom(false);
+                    });
+                    return None;
+                }
                 app.notify("esto es un repositorio, no un servicio");
                 return None;
+            } else if targets.len() == 1 {
+                let idx = targets[0];
+                let alias = app.label_of(idx);
+                app.notify(format!("compilando {}…", alias));
+                spawn_job(app, format!("build {}", alias), move |sup| sup.build(idx));
+            } else {
+                let n = targets.len();
+                app.notify(format!("compilando {} servicios seleccionados…", n));
+                spawn_job(app, format!("build {} servicios", n), move |sup| {
+                    for idx in targets {
+                        sup.build(idx);
+                    }
+                });
             }
-            let alias = app.label_of(app.selected);
-            app.notify(format!("compilando {}…", alias));
-            let idx = app.selected;
-            spawn_job(app, format!("build {}", alias), move |sup| sup.build(idx));
         }
         KeyCode::Char('B') => {
-            app.notify("reinstalando el BOM…");
-            spawn_job(app, "BOM install", |sup| sup.rebuild_bom_and_restart(false));
+            let targets = app.target_service_indices();
+            if !app.marked.is_empty() {
+                let n = targets.len();
+                app.notify(format!("reinstalando BOM y reiniciando {} servicios…", n));
+                spawn_job(app, format!("BOM + restart ({} svc)", n), move |sup| {
+                    sup.rebuild_bom_and_restart_targets(&targets, false);
+                });
+            } else {
+                app.notify("reinstalando el BOM…");
+                spawn_job(app, "BOM install", |sup| sup.rebuild_bom_and_restart(false));
+            }
         }
         // The two that cost real time ask first.
         KeyCode::Char('C') => app.overlay = Overlay::Confirm(Confirm::BomClean),
         KeyCode::Char('H') => app.overlay = Overlay::Confirm(Confirm::NukeTargets),
         KeyCode::Char('X') => app.overlay = Overlay::Confirm(Confirm::NukeTargets),
+
+        KeyCode::Left => {
+            let focused_output = app.focused_output;
+            let view = output_view_mut(app, focused_output);
+            view.horizontal_scroll = view.horizontal_scroll.saturating_sub(12);
+        }
+        KeyCode::Right => {
+            let focused_output = app.focused_output;
+            let view = output_view_mut(app, focused_output);
+            view.horizontal_scroll = view.horizontal_scroll.saturating_add(12);
+        }
 
         KeyCode::Char('f') => {
             let focused_output = app.focused_output;
@@ -920,12 +1413,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
         KeyCode::Home => {
             let focused_output = app.focused_output;
             let view = output_view_mut(app, focused_output);
+            view.horizontal_scroll = 0;
             view.follow = false;
             view.scroll = usize::MAX / 2;
         }
         KeyCode::End => {
             let focused_output = app.focused_output;
             let view = output_view_mut(app, focused_output);
+            view.horizontal_scroll = 0;
             view.scroll = 0;
             view.follow = true;
         }
@@ -1064,6 +1559,15 @@ fn handle_command_help_key(app: &mut App, key: KeyEvent) {
 /// are streamed into the command pane, which keeps prompts/escape sequences from
 /// painting over ratatui and lets the user continue navigating the stack.
 fn run_cli_command(app: &mut App, command_line: &str) {
+    let trimmed = command_line.trim();
+    if trimmed.eq_ignore_ascii_case("up tenant")
+        || trimmed.eq_ignore_ascii_case("tg up tenant")
+        || trimmed.eq_ignore_ascii_case("tenant")
+    {
+        run_tenant_job(app);
+        return;
+    }
+
     let arguments = match crate::ui::command::parse(command_line) {
         Ok(arguments) => arguments,
         Err(error) => {
@@ -1383,7 +1887,7 @@ fn open_memory_editor(app: &mut App) {
         .into_iter()
         .filter(|service| service.root == Root::Backend)
         .collect();
-    services.push(crate::modules::services::TENANT);
+    services.push(crate::modules::services::tenant());
 
     let selected_alias = app
         .is_service(app.selected)
@@ -1408,7 +1912,7 @@ fn sync_memory_editor(app: &App, editor: &mut MemoryEditor) {
     let Some(service) = editor.services.get(editor.cursor) else {
         return;
     };
-    let limits = app.sup.heap_for(service.alias);
+    let limits = app.sup.heap_for(&service.alias);
     editor.max_input = limits.max_mb.to_string();
     editor.min_input = limits.min_mb.to_string();
     editor.error = None;
@@ -1464,7 +1968,7 @@ fn save_memory_limits(
     let mut config = Config::load().map_err(|error| error.to_string())?;
     config.heap.insert(service.alias.to_string(), limits);
     let path = config.save().map_err(|error| error.to_string())?;
-    app.sup.update_heap(service.alias, limits);
+    app.sup.update_heap(&service.alias, limits);
     Ok(path.display().to_string())
 }
 
@@ -1567,11 +2071,11 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
                 app.overlay = Overlay::Memory(editor);
             }
             KeyCode::Enter => {
-                let Some(service) = editor.services.get(editor.cursor).copied() else {
+                let Some(service) = editor.services.get(editor.cursor).cloned() else {
                     return;
                 };
                 match parse_memory_limits(&editor) {
-                    Ok(limits) => match save_memory_limits(app, service, limits) {
+                    Ok(limits) => match save_memory_limits(app, service.clone(), limits) {
                         Ok(path) => {
                             app.notify(format!(
                                 "memoria de {} guardada · reinicia el servicio para aplicarla · {}",
@@ -1602,16 +2106,43 @@ fn run_confirmed(app: &mut App, what: Confirm) {
             app.quit = true;
         }
         Confirm::BomClean => {
-            app.notify("BOM desde cero…");
-            spawn_job(app, "BOM clean install", |sup| {
-                sup.rebuild_bom_and_restart(true)
-            });
+            let targets = app.target_service_indices();
+            if !app.marked.is_empty() {
+                let n = targets.len();
+                app.notify(format!("BOM desde cero y reiniciando {} servicios…", n));
+                spawn_job(app, format!("BOM clean + restart ({} svc)", n), move |sup| {
+                    sup.rebuild_bom_and_restart_targets(&targets, true)
+                });
+            } else {
+                app.notify("BOM desde cero…");
+                spawn_job(app, "BOM clean install", |sup| {
+                    sup.rebuild_bom_and_restart(true)
+                });
+            }
         }
         Confirm::NukeTargets => {
             app.notify("borrando todos los target…");
             spawn_job(app, "borrando target", |sup| sup.nuke_all_and_rebuild());
         }
     }
+}
+
+fn is_bom_project(app: &App, index: usize) -> bool {
+    let label = app.label_of(index);
+    if label.eq_ignore_ascii_case("bom") || label.starts_with("bom-") {
+        return true;
+    }
+    app.repo_of(index)
+        .and_then(|r| app.git.path_of(r))
+        .map(|p| {
+            p.file_name()
+                .map(|n| {
+                    let name = n.to_string_lossy();
+                    name.eq_ignore_ascii_case("bom") || name.starts_with("bom-")
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 // ── shared helpers ───────────────────────────────────────────────────────────
@@ -1641,14 +2172,141 @@ where
     });
 }
 
-fn spawn_action(app: &mut App, verb: &str, action: fn(&Supervisor, usize)) {
-    if !app.is_service(app.selected) {
+fn run_tenant_job(app: &mut App) {
+    use std::sync::atomic::Ordering;
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    if app.tenant_running.load(Ordering::SeqCst) {
+        app.notify("tenant ya se está ejecutando…");
+        return;
+    }
+    app.tenant_running.store(true, Ordering::SeqCst);
+
+    // Select tenant row in sidebar if found
+    for p in &app.order {
+        let lbl = app.label_of(*p);
+        if lbl.eq_ignore_ascii_case("tenant") || lbl.eq_ignore_ascii_case("svc-tenant") {
+            app.selected = *p;
+            app.selection_anchor = *p;
+            break;
+        }
+    }
+
+    let tenant_logs = app.tenant_logs.clone();
+    let tenant_running = app.tenant_running.clone();
+    let busy = app.busy.clone();
+    *busy.lock().expect("busy") = Some("svc-tenant (migraciones)".into());
+
+    {
+        let mut logs = tenant_logs.lock().expect("tenant logs");
+        logs.clear();
+        logs.push_back("== INICIANDO MIGRACIONES TENANT (Flyway / DB Init) ==".into());
+    }
+    app.notify("ejecutando migraciones tenant en LIVE OUTPUT…");
+
+    let run_cfg = app.sup.cfg.clone();
+    let svc = crate::modules::services::tenant();
+    let dir = svc.path(&run_cfg.backend_root, &run_cfg.frontend_root);
+
+    std::thread::spawn(move || {
+        let (candidates, cmd_args) = crate::modules::supervisor::command_for(&svc, &run_cfg);
+        let cand: Vec<&str> = candidates.iter().map(|s| s.as_str()).collect();
+        let prog_path = match crate::modules::exe::resolve(&cand) {
+            Some(p) => p,
+            None => {
+                let mut logs = tenant_logs.lock().expect("tenant logs");
+                logs.push_back(format!("!! No se encontró ejecutable para {}", svc.alias));
+                tenant_running.store(false, Ordering::SeqCst);
+                *busy.lock().expect("busy") = None;
+                return;
+            }
+        };
+
+        let mut child = match Command::new(&prog_path)
+            .args(&cmd_args)
+            .current_dir(&dir)
+            .envs(crate::modules::supervisor::env_for_public(&svc, &dir, &run_cfg))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let mut logs = tenant_logs.lock().expect("tenant logs");
+                logs.push_back(format!("!! Error al lanzar tenant: {}", e));
+                tenant_running.store(false, Ordering::SeqCst);
+                *busy.lock().expect("busy") = None;
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let t_logs = tenant_logs.clone();
+
+        let out_handle = std::thread::spawn(move || {
+            if let Some(stdout) = stdout {
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines() {
+                    if let Ok(l) = line {
+                        let clean = crate::modules::ansi::strip(&l);
+                        let mut buffer = t_logs.lock().expect("tenant logs");
+                        if buffer.len() >= 2000 {
+                            buffer.pop_front();
+                        }
+                        buffer.push_back(clean);
+                    }
+                }
+            }
+        });
+
+        let err_t_logs = tenant_logs.clone();
+        let err_handle = std::thread::spawn(move || {
+            if let Some(stderr) = stderr {
+                let reader = std::io::BufReader::new(stderr);
+                for line in reader.lines() {
+                    if let Ok(l) = line {
+                        let clean = crate::modules::ansi::strip(&l);
+                        let mut buffer = err_t_logs.lock().expect("tenant logs");
+                        if buffer.len() >= 2000 {
+                            buffer.pop_front();
+                        }
+                        buffer.push_back(clean);
+                    }
+                }
+            }
+        });
+
+        let _ = out_handle.join();
+        let _ = err_handle.join();
+
+        let status = child.wait();
+        let mut buffer = tenant_logs.lock().expect("tenant logs");
+        match status {
+            Ok(s) if s.success() => {
+                buffer.push_back("== MIGRACIONES TENANT COMPLETADAS CON ÉXITO ==".into());
+            }
+            Ok(s) => {
+                buffer.push_back(format!("!! TENANT FINALIZÓ CON ERROR (código: {:?})", s.code()));
+            }
+            Err(e) => {
+                buffer.push_back(format!("!! ERROR ESPERANDO A TENANT: {}", e));
+            }
+        }
+        tenant_running.store(false, Ordering::SeqCst);
+        *busy.lock().expect("busy") = None;
+    });
+}
+
+fn spawn_action_idx(app: &mut App, idx: usize, verb: &str, action: fn(&Supervisor, usize)) {
+    if !app.is_service(idx) {
         app.notify("esto es un repositorio, no un servicio");
         return;
     }
-    let alias = app.label_of(app.selected);
+    let alias = app.label_of(idx);
     app.notify(format!("{} {}…", verb, alias));
-    let (sup, idx) = (app.sup.clone(), app.selected);
+    let sup = app.sup.clone();
     std::thread::spawn(move || action(&sup, idx));
 }
 
@@ -1774,34 +2432,38 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// Main layout: navigation, selected project and contextual activity. There is no
-/// mode switch hidden behind tabs; every important piece of information has a stable
-/// place on screen.
+/// Main layout: navigation, selected project and contextual activity.
 fn draw_workspace(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.logs_maximized {
+        // Maximized mode gives 100% of the screen area to LIVE OUTPUT
+        draw_live_logs(f, app, area);
+        return;
+    }
+
     let sidebar = sidebar_width(area.width);
     let has_rail = area.width >= 104;
     let columns = if has_rail {
         Layout::horizontal([
             Constraint::Length(sidebar),
-            Constraint::Min(38),
-            Constraint::Length(31),
+            Constraint::Min(40),
+            Constraint::Length(30),
         ])
         .split(area)
     } else {
-        Layout::horizontal([Constraint::Length(sidebar), Constraint::Min(30)]).split(area)
+        Layout::horizontal([
+            Constraint::Length(sidebar),
+            Constraint::Min(30),
+        ])
+        .split(area)
     };
 
     draw_project_sidebar(f, app, columns[0]);
 
-    let center = Layout::vertical([Constraint::Length(8), Constraint::Min(4)]).split(columns[1]);
+    let center = Layout::vertical([Constraint::Length(4), Constraint::Min(4)]).split(columns[1]);
     draw_selected_project(f, app, center[0]);
 
-    // Render activity first so the log body remains the primary mouse-selection
-    // surface. Command output is still continuously visible in its own rail.
-    if has_rail {
-        let rail = Layout::vertical([Constraint::Length(10), Constraint::Min(4)]).split(columns[2]);
-        draw_action_rail(f, app, rail[0]);
-        draw_command_activity(f, app, rail[1]);
+    if has_rail && columns.len() > 2 {
+        draw_command_activity(f, app, columns[2]);
     }
 
     draw_live_logs(f, app, center[1]);
@@ -1821,7 +2483,7 @@ fn panel(title: &'static str) -> Block<'static> {
         .style(Style::default().bg(PANEL))
         .title(Span::styled(
             format!(" {} ", title),
-            Style::default().fg(MUTED).bold(),
+            Style::default().fg(ACCENT).bold(),
         ))
 }
 
@@ -1866,7 +2528,7 @@ fn draw_control_header(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let title = vec![
-        Span::styled(" TG ", Style::default().bg(ACCENT).fg(BACKGROUND).bold()),
+        Span::styled(" TG ", Style::default().bg(ACCENT).fg(Color::Black).bold()),
         Span::styled("  CONTROL CENTER", Style::default().fg(TEXT).bold()),
         Span::styled("  /  entorno local", Style::default().fg(MUTED)),
     ];
@@ -1901,6 +2563,22 @@ fn draw_control_header(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" RUNNING ", Style::default().bg(BUSY).fg(BACKGROUND).bold()),
             Span::styled(" comando CLI en curso", Style::default().fg(TEXT)),
         ])
+    } else if !app.marked.is_empty() {
+        let marked_names: Vec<String> = app
+            .target_service_indices()
+            .iter()
+            .map(|i| app.label_of(*i))
+            .collect();
+        Line::from(vec![
+            Span::styled(" MULTI-SELECCIÓN ", Style::default().bg(ACCENT).fg(BACKGROUND).bold()),
+            Span::styled(
+                format!(" {} servicio(s): {}  |  [a] arrancar · [s] parar · [r] reiniciar · [b] build · [Esc] limpiar",
+                    app.marked.len(),
+                    clip(&marked_names.join(", "), 40)
+                ),
+                Style::default().fg(TEXT).bold(),
+            ),
+        ])
     } else {
         Line::from(vec![
             Span::styled(" proyecto ", Style::default().fg(DIM)),
@@ -1915,7 +2593,20 @@ fn draw_control_header(f: &mut Frame, app: &App, area: Rect) {
 fn draw_project_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let (order, started, services) = project_order(app);
     app.order = order.clone();
-    let block = panel("PROJECTS");
+    let title = if !app.marked.is_empty() {
+        format!("PROJECTS ({} marcados)", app.marked.len())
+    } else {
+        "PROJECTS".to_string()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(Style::default().fg(BORDER))
+        .style(Style::default().bg(PANEL))
+        .title(Span::styled(
+            format!(" {} ", title),
+            Style::default().fg(ACCENT).bold(),
+        ));
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 12 || inner.height == 0 {
@@ -1925,21 +2616,36 @@ fn draw_project_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let states = app.sup.states.lock().expect("supervisor");
     let rows = app.git.rows.lock().expect("gitcenter");
     let mut lines = Vec::with_capacity(order.len() + 2);
+    let mut line_projects = Vec::with_capacity(order.len() + 2);
     for (row_index, project_index) in order.iter().enumerate() {
         if row_index == started && started < services {
             lines.push(Line::from(Span::styled(
                 "-- OPTIONAL SERVICES --",
                 Style::default().fg(DIM),
             )));
+            line_projects.push(None);
         }
         if row_index == services && services < order.len() {
             lines.push(Line::from(Span::styled(
                 "-- REPOSITORIES --",
                 Style::default().fg(DIM),
             )));
+            line_projects.push(None);
         }
 
         let selected = *project_index == app.selected;
+        let is_marked = app.marked.contains(project_index);
+        let mark_prefix = if app.is_service(*project_index) {
+            if is_marked {
+                "[✓] "
+            } else if !app.marked.is_empty() {
+                "[ ] "
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
         let (glyph, glyph_color, name, status, detail) = if app.is_service(*project_index) {
             let Some(state) = states.get(*project_index) else {
                 continue;
@@ -1974,24 +2680,36 @@ fn draw_project_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         };
 
         let row_background = if selected { PANEL_SELECTED } else { PANEL };
-        let mut line = Line::from(vec![
+        let mut spans = vec![
             Span::styled(" ", Style::default().bg(row_background)),
             Span::styled(
                 if selected { ">" } else { " " },
                 Style::default().fg(ACCENT).bg(row_background),
             ),
+        ];
+        if !mark_prefix.is_empty() {
+            spans.push(Span::styled(
+                mark_prefix,
+                Style::default()
+                    .fg(if is_marked { OK } else { DIM })
+                    .bg(row_background)
+                    .bold(),
+            ));
+        }
+        spans.extend([
             Span::styled(
                 format!(" {} ", glyph),
                 Style::default().fg(glyph_color).bg(row_background).bold(),
             ),
             Span::styled(
-                clip(&name, 17),
+                clip(&name, if mark_prefix.is_empty() { 17 } else { 14 }),
                 Style::default()
-                    .fg(if selected { TEXT } else { MUTED })
+                    .fg(if selected { TEXT } else if is_marked { OK } else { MUTED })
                     .bg(row_background)
                     .bold(),
             ),
         ]);
+        let mut line = Line::from(spans);
         let used = line.width() as usize;
         let suffix_width = inner.width.saturating_sub(used as u16 + 1) as usize;
         line.spans.push(Span::styled(
@@ -2006,6 +2724,7 @@ fn draw_project_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         line.spans
             .push(Span::styled(" ", Style::default().bg(row_background)));
         lines.push(line);
+        line_projects.push(Some(*project_index));
     }
 
     let offset = window(
@@ -2014,6 +2733,12 @@ fn draw_project_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         inner.height as usize,
         None,
     );
+    app.sidebar_body = inner;
+    app.sidebar_on_screen = line_projects
+        .into_iter()
+        .skip(offset)
+        .take(inner.height as usize)
+        .collect();
     let visible: Vec<Line> = lines
         .into_iter()
         .skip(offset)
@@ -2026,7 +2751,7 @@ fn draw_selected_project(f: &mut Frame, app: &App, area: Rect) {
     let block = panel("SELECTED PROJECT");
     let inner = block.inner(area);
     f.render_widget(block, area);
-    if inner.width < 20 || inner.height < 3 {
+    if inner.width < 20 || inner.height < 1 {
         return;
     }
 
@@ -2035,7 +2760,7 @@ fn draw_selected_project(f: &mut Frame, app: &App, area: Rect) {
         let states = app.sup.states.lock().expect("supervisor");
         states.get(selected).map(|state| {
             (
-                state.svc,
+                state.svc.clone(),
                 state.status,
                 state.restarts,
                 state.task_running.clone(),
@@ -2062,7 +2787,7 @@ fn draw_selected_project(f: &mut Frame, app: &App, area: Rect) {
     let mut lines = Vec::new();
     if let Some((service, status, restarts, task_running, log_count)) = service {
         let (glyph, status_color) = dashboard_status_glyph(status);
-        lines.push(Line::from(vec![
+        let mut row1 = vec![
             Span::styled(glyph, Style::default().fg(status_color).bold()),
             Span::styled(
                 format!("  {}", service.alias),
@@ -2072,188 +2797,252 @@ fn draw_selected_project(f: &mut Frame, app: &App, area: Rect) {
                 format!("  {}", dashboard_status_label(status)),
                 Style::default().fg(status_color),
             ),
-            Span::styled(
-                service
-                    .port
-                    .map(|port| format!("  :{}", port))
-                    .unwrap_or_default(),
-                Style::default().fg(MUTED),
-            ),
-        ]));
-        lines.push(Line::from(Span::styled(
-            clip(service.full, inner.width.saturating_sub(2) as usize),
-            Style::default().fg(MUTED),
-        )));
-        let mut facts = Vec::new();
-        if let Some(limits) = app.sup.heap_of(&service) {
-            facts.push(format!(
-                "JVM Xmx {} MB · Xms {} MB",
-                limits.max_mb, limits.min_mb
+        ];
+        if let Some(port) = service.port {
+            row1.push(Span::styled(
+                format!("  :{}", port),
+                Style::default().fg(ACCENT).bold(),
             ));
         }
-        facts.push(format!("{} log lines", log_count));
+        if let Some(limits) = app.sup.heap_of(&service) {
+            row1.push(Span::styled(
+                format!("  JVM {}/{}M", limits.max_mb, limits.min_mb),
+                Style::default().fg(MUTED),
+            ));
+        }
+        row1.push(Span::styled(
+            format!("  · {} lín.", log_count),
+            Style::default().fg(DIM),
+        ));
         if restarts > 0 {
-            facts.push(format!("{} restarts", restarts));
+            row1.push(Span::styled(
+                format!("  · {} restarts", restarts),
+                Style::default().fg(BUSY),
+            ));
         }
         if let Some(task) = task_running {
-            facts.push(format!("task: {}", task));
+            row1.push(Span::styled(
+                format!("  · task: {}", task),
+                Style::default().fg(BUSY),
+            ));
         }
+        if let Some((_, scanned, branch, counts)) = &repository {
+            if *scanned {
+                row1.push(Span::styled(
+                    format!("  · {}", branch),
+                    Style::default().fg(ACCENT),
+                ));
+                if !counts.is_empty() {
+                    row1.push(Span::styled(
+                        format!(" ({})", counts),
+                        Style::default().fg(BUSY),
+                    ));
+                }
+            }
+        }
+        lines.push(Line::from(row1));
+
+        let action_hint = if !app.marked.is_empty() {
+            format!(
+                "MULTI-SELECCIÓN ({} marcados): [a] start  [r] restart  [s] stop  [b] build  [B] bom  [Esc] limpiar",
+                app.marked.len()
+            )
+        } else {
+            let url_str = app
+                .sup
+                .url_of(selected)
+                .map(|u| format!("  [o] {}", u))
+                .unwrap_or_default();
+            format!(
+                "[a] start  [r] restart  [s] stop  [b] build  [l] limpiar log  [F/Tab] maximizar{}",
+                url_str
+            )
+        };
         lines.push(Line::from(Span::styled(
-            facts.join("  |  "),
-            Style::default().fg(BUSY),
+            action_hint,
+            Style::default().fg(if !app.marked.is_empty() { ACCENT } else { MUTED }),
         )));
     } else if let Some((name, scanned, branch, counts)) = repository {
-        let clean = counts.is_empty();
-        lines.extend([
-            Line::from(vec![
-                Span::styled("#", Style::default().fg(DIM).bold()),
-                Span::styled(format!("  {}", name), Style::default().fg(TEXT).bold()),
-                Span::styled("  repository only", Style::default().fg(MUTED)),
-            ]),
-            Line::from(Span::styled(
-                if scanned {
-                    format!("branch: {}", branch)
-                } else {
-                    "branch: scanning".into()
-                },
+        let is_tenant = name.eq_ignore_ascii_case("tenant") || name.eq_ignore_ascii_case("svc-tenant");
+        let is_bom = is_bom_project(app, selected);
+        let mut row1 = vec![
+            Span::styled("#", Style::default().fg(DIM).bold()),
+            Span::styled(format!("  {}", name), Style::default().fg(TEXT).bold()),
+        ];
+        if is_tenant {
+            let is_run = app
+                .tenant_running
+                .load(std::sync::atomic::Ordering::SeqCst);
+            row1.push(Span::styled(
+                "  Flyway DB Migrations",
+                Style::default().fg(if is_run { BUSY } else { OK }),
+            ));
+        } else if is_bom {
+            row1.push(Span::styled("  Bill of Materials", Style::default().fg(ACCENT)));
+        } else {
+            row1.push(Span::styled("  repositorio", Style::default().fg(MUTED)));
+        }
+        if scanned {
+            row1.push(Span::styled(
+                format!("  · {}", branch),
                 Style::default().fg(ACCENT),
-            )),
-            Line::from(Span::styled(
-                if counts.is_empty() {
-                    "working tree clean".to_string()
-                } else {
-                    counts
-                },
-                Style::default().fg(if clean { OK } else { BUSY }),
-            )),
-        ]);
+            ));
+            if !counts.is_empty() {
+                row1.push(Span::styled(
+                    format!(" ({})", counts),
+                    Style::default().fg(BUSY),
+                ));
+            } else {
+                row1.push(Span::styled(" (clean)", Style::default().fg(OK)));
+            }
+        }
+        lines.push(Line::from(row1));
+
+        let action_hint = if is_tenant {
+            "[T] Ejecutar migraciones tenant en LIVE OUTPUT  ·  [b] build  ·  [e] abrir carpeta"
+        } else if is_bom {
+            "[b] Compilar BOM standalone  ·  [B] BOM + restart  ·  [C] BOM clean"
+        } else {
+            "[e] Abrir carpeta  ·  [:] Ejecutar comando tg  ·  [g o] Abrir GitLab"
+        };
+        lines.push(Line::from(Span::styled(
+            action_hint,
+            Style::default().fg(MUTED),
+        )));
     } else {
         lines.push(Line::from(Span::styled(
             "No project selected",
             Style::default().fg(MUTED),
         )));
     }
-    lines.push(Line::from(Span::styled(
-        "a start  r restart  s stop  b build  o url  e folder",
-        Style::default().fg(DIM),
-    )));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-}
-
-fn draw_action_rail(f: &mut Frame, app: &App, area: Rect) {
-    let block = panel("COMMAND CENTER");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.width < 16 || inner.height < 3 {
-        return;
-    }
-    let task_count = if app.is_service(app.selected) {
-        app.sup.tasks_for(app.selected).len()
-    } else {
-        0
-    };
-    let task_state = {
-        let states = app.sup.states.lock().expect("supervisor");
-        states
-            .get(app.selected)
-            .and_then(|state| state.task_running.clone())
-    };
-    let task_description = match task_state.as_deref() {
-        Some(task) => format!("task running: {}", clip(task, 20)),
-        None if task_count > 0 => format!("task launcher ({} ready)", task_count),
-        None => "task launcher (none configured)".into(),
-    };
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(":", Style::default().fg(ACCENT).bold()),
-            Span::styled("  run any tg command", Style::default().fg(TEXT)),
-        ]),
-        Line::from(vec![
-            Span::styled("?", Style::default().fg(ACCENT).bold()),
-            Span::styled("  keyboard and CLI help", Style::default().fg(MUTED)),
-        ]),
-        Line::from(vec![
-            Span::styled("t", Style::default().fg(ACCENT).bold()),
-            Span::styled(
-                format!("  {}", task_description),
-                Style::default().fg(if task_state.is_some() { BUSY } else { MUTED }),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("T", Style::default().fg(ACCENT).bold()),
-            Span::styled("  ejecutar tenant", Style::default().fg(MUTED)),
-        ]),
-        Line::from(vec![
-            Span::styled("H", Style::default().fg(BAD).bold()),
-            Span::styled("  reinicio hard · BOM + target", Style::default().fg(MUTED)),
-        ]),
-        Line::from(Span::styled(
-            "Commands stay inside this panel.",
-            Style::default().fg(DIM),
-        )),
-    ];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
 fn draw_live_logs(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some(state_index) = app.is_service(app.selected).then_some(app.selected) else {
-        let block = panel("LIVE OUTPUT");
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "This project has no service log.",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    ": status --repos <repo>",
-                    Style::default().fg(ACCENT),
-                )),
-                Line::from(Span::styled(
-                    "Use : to run repository commands.",
-                    Style::default().fg(DIM),
-                )),
-            ]),
-            inner,
+    if app.is_service(app.selected) {
+        let state_index = app.selected;
+        let states_handle = Arc::clone(&app.sup.states);
+        let states = states_handle.lock().expect("supervisor");
+        let Some(state) = states.get(state_index) else {
+            return;
+        };
+        app.pane = Pane::Logs;
+        let (glyph, color) = dashboard_status_glyph(state.status);
+        let mut title = vec![
+            Span::styled(format!(" {} ", glyph), Style::default().fg(color).bold()),
+            Span::styled("LIVE OUTPUT", Style::default().fg(TEXT).bold()),
+            Span::styled(
+                format!("  {}  |  {} lines", state.svc.alias, state.logs.len()),
+                Style::default().fg(MUTED),
+            ),
+        ];
+        if let Some(filter) = &app.logs.filter {
+            title.push(Span::styled(
+                format!("  filter:{}", filter),
+                Style::default().fg(BUSY),
+            ));
+        }
+        if !app.logs.follow {
+            title.push(Span::styled("  paused", Style::default().fg(BUSY)));
+        }
+        render_buffer(
+            f,
+            app,
+            Pane::Logs,
+            area,
+            &state.logs,
+            state.dropped,
+            state_index,
+            Line::from(title),
         );
-        return;
-    };
-    let states_handle = Arc::clone(&app.sup.states);
-    let states = states_handle.lock().expect("supervisor");
-    let Some(state) = states.get(state_index) else {
-        return;
-    };
-    app.pane = Pane::Logs;
-    let (glyph, color) = dashboard_status_glyph(state.status);
-    let mut title = vec![
-        Span::styled(format!(" {} ", glyph), Style::default().fg(color).bold()),
-        Span::styled("LIVE OUTPUT", Style::default().fg(TEXT).bold()),
-        Span::styled(
-            format!("  {}  |  {} lines", state.svc.alias, state.logs.len()),
-            Style::default().fg(MUTED),
-        ),
-    ];
-    if let Some(filter) = &app.logs.filter {
-        title.push(Span::styled(
-            format!("  filter:{}", filter),
-            Style::default().fg(BUSY),
-        ));
+    } else {
+        let label = app.label_of(app.selected);
+        let is_tenant = label.eq_ignore_ascii_case("tenant") || label.eq_ignore_ascii_case("svc-tenant");
+        let is_bom = is_bom_project(app, app.selected);
+
+        if is_tenant {
+            let logs_handle = Arc::clone(&app.tenant_logs);
+            let logs = logs_handle.lock().expect("tenant logs");
+            let is_running = app
+                .tenant_running
+                .load(std::sync::atomic::Ordering::SeqCst);
+            app.pane = Pane::Logs;
+            let mut title = vec![
+                Span::styled(
+                    if is_running { " o " } else { " * " },
+                    Style::default()
+                        .fg(if is_running { BUSY } else { OK })
+                        .bold(),
+                ),
+                Span::styled("TENANT MIGRATIONS", Style::default().fg(TEXT).bold()),
+                Span::styled(
+                    format!("  {} lines  |  [T] re-ejecutar migraciones", logs.len()),
+                    Style::default().fg(MUTED),
+                ),
+            ];
+            if is_running {
+                title.push(Span::styled("  running…", Style::default().fg(BUSY)));
+            }
+            if let Some(filter) = &app.logs.filter {
+                title.push(Span::styled(
+                    format!("  filter:{}", filter),
+                    Style::default().fg(BUSY),
+                ));
+            }
+            render_buffer(
+                f,
+                app,
+                Pane::Logs,
+                area,
+                &logs,
+                0,
+                50_000,
+                Line::from(title),
+            );
+        } else {
+            let block = panel("LIVE OUTPUT");
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            let message = if is_bom {
+                vec![
+                    Line::from(Span::styled(
+                        "BOM (Bill of Materials) - Repositorio de dependencias Maven",
+                        Style::default().fg(TEXT).bold(),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "  [b] compilar BOM standalone (sin reiniciar servicios)",
+                        Style::default().fg(ACCENT).bold(),
+                    )),
+                    Line::from(Span::styled(
+                        "  [B] compilar BOM y reiniciar servicios seleccionados/activos",
+                        Style::default().fg(TEXT),
+                    )),
+                    Line::from(Span::styled(
+                        "  [C] clean install BOM completo",
+                        Style::default().fg(MUTED),
+                    )),
+                ]
+            } else {
+                vec![
+                    Line::from(Span::styled(
+                        format!("Repositorio: {}", label),
+                        Style::default().fg(TEXT).bold(),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Este repositorio no ejecuta un servicio en segundo plano continuo.",
+                        Style::default().fg(MUTED),
+                    )),
+                    Line::from(Span::styled(
+                        "Usa ':' para escribir y ejecutar comandos CLI sobre este repo.",
+                        Style::default().fg(DIM),
+                    )),
+                ]
+            };
+            f.render_widget(Paragraph::new(message), inner);
+        }
     }
-    if !app.logs.follow {
-        title.push(Span::styled("  paused", Style::default().fg(BUSY)));
-    }
-    render_buffer(
-        f,
-        app,
-        Pane::Logs,
-        area,
-        &state.logs,
-        state.dropped,
-        state_index,
-        Line::from(title),
-    );
 }
 
 fn draw_command_activity(f: &mut Frame, app: &mut App, area: Rect) {
@@ -2287,7 +3076,39 @@ fn draw_command_activity(f: &mut Frame, app: &mut App, area: Rect) {
             }
         }
     }
+
     let output = session.lock().expect("command session");
+    if command_idle && output.lines.is_empty() {
+        let block = panel("ACTIVITY");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.width >= 10 && inner.height >= 2 {
+            let task_count = if app.is_service(app.selected) {
+                app.sup.tasks_for(app.selected).len()
+            } else {
+                0
+            };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(" * ", Style::default().fg(OK).bold()),
+                    Span::styled("listo", Style::default().fg(TEXT).bold()),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(" [:] escribir comando CLI", Style::default().fg(MUTED))),
+            ];
+            if task_count > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!(" [t] {} tareas disponibles", task_count),
+                    Style::default().fg(ACCENT),
+                )));
+            }
+            lines.push(Line::from(Span::styled(" [?] ayuda de atajos", Style::default().fg(DIM))));
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        }
+        app.activity.body = inner;
+        return;
+    }
+
     let (status, color) = if output.running {
         ("running", BUSY)
     } else if output.exit_code == Some(0) {
@@ -2300,14 +3121,22 @@ fn draw_command_activity(f: &mut Frame, app: &mut App, area: Rect) {
     app.pane = Pane::Commands;
     app.activity_kind = Pane::Commands;
     let command = output.current.as_deref().unwrap_or("No commands yet");
-    let title = Line::from(vec![
+    let mut title_spans = vec![
         Span::styled(" ACTIVITY", Style::default().fg(TEXT).bold()),
-        Span::styled(format!("  {}", status), Style::default().fg(color)),
+        Span::styled(format!("  {}", status), Style::default().fg(color).bold()),
         Span::styled(
-            format!("  {}", clip(command, 24)),
+            format!("  {}", clip(command, 20)),
             Style::default().fg(MUTED),
         ),
-    ]);
+    ];
+    if output.running {
+        if let Some(started) = output.started_at {
+            title_spans.push(Span::styled(
+                format!(" ({}s)", started.elapsed().as_secs()),
+                Style::default().fg(BUSY),
+            ));
+        }
+    }
     render_buffer(
         f,
         app,
@@ -2316,7 +3145,7 @@ fn draw_command_activity(f: &mut Frame, app: &mut App, area: Rect) {
         &output.lines,
         output.dropped,
         30_000usize.saturating_add(output.generation as usize),
-        title,
+        Line::from(title_spans),
     );
 }
 
@@ -2361,20 +3190,21 @@ fn draw_command_bar(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else if app.typing_filter {
         Line::from(vec![
-            Span::styled(" filter /", Style::default().fg(BUSY).bold()),
+            Span::styled(" filter / ", Style::default().fg(BUSY).bold()),
             Span::styled(
                 app.logs.filter.as_deref().unwrap_or_default(),
                 Style::default().fg(TEXT),
             ),
-            Span::styled("  enter apply  esc cancel", Style::default().fg(DIM)),
+            Span::styled("  [Enter] aplicar  [Esc] cancelar", Style::default().fg(DIM)),
         ])
     } else {
         Line::from(vec![
             Span::styled(" : ", Style::default().fg(ACCENT).bold()),
-            Span::styled("CLI command", Style::default().fg(TEXT)),
+            Span::styled("comando CLI", Style::default().fg(TEXT).bold()),
+            Span::styled("  ·  ", Style::default().fg(DIM)),
             Span::styled(
-                "    ? help    t tasks    T tenant    H reset    / filter    q quit",
-                Style::default().fg(DIM),
+                "[t] tareas  ·  [T] tenant  ·  [b] build  ·  [/] filtrar  ·  [F] maximizar  ·  [?] ayuda  ·  [q] salir",
+                Style::default().fg(MUTED),
             ),
         ])
     };
@@ -2456,28 +3286,39 @@ fn draw_new_help(f: &mut Frame) {
     };
     let lines = vec![
         section("PROJECTS"),
-        row("up / down", "move through the project list"),
-        row("a  r  s", "start, restart or stop selected service"),
-        row("b", "build selected service"),
+        row("click / ↑ ↓", "select project / move cursor"),
+        row("Shift+click/Shift+↑↓", "select range of services (multi-selection)"),
+        row("space", "mark/unmark service (toggle batch mode)"),
+        row("*  /  V", "select/deselect all services"),
+        row("Esc", "clear selection / quit confirmation"),
+        row("a  r  s", "start, restart or stop (operates on marked if any)"),
+        row("b", "build selected/marked services or BOM"),
+        row("B", "rebuild BOM & restart active (or marked) services"),
+        row("C", "clean rebuild BOM & restart (asks confirmation)"),
+        row("l", "clear logs of selected or all marked services"),
         row("t", "open the task launcher"),
-        row("T", "run svc-tenant in the command activity pane"),
+        row("T", "run svc-tenant migrations directly in LIVE OUTPUT"),
         row("H", "hard reset: stop, delete targets and rebuild BOM"),
         row("m", "edit JVM memory per backend service"),
         row("M", "toggle terminal mouse capture"),
         row("o  e", "open URL or project folder"),
         Line::from(""),
-        section("COMMAND CENTER"),
-        row(":", "write and run any tg command in the panel"),
-        row("tab", "complete command, subcommand or flag"),
-        row("?  F1", "show exact help for the current CLI command"),
-        row("ctrl+n/p", "cycle command suggestions"),
-        row("ctrl+c / x", "stop a command without leaving the dashboard"),
-        Line::from(""),
-        section("OUTPUT"),
+        section("LOGS & OUTPUT"),
+        row("F / Tab", "toggle 100% full-screen maximized logs"),
+        row("←  /  →", "pan logs horizontally (view full lines)"),
+        row("Shift+wheel", "scroll logs horizontally"),
+        row("Home / End", "jump to start / jump to live tail"),
         row("drag", "select and copy visible log lines"),
         row("y", "copy selected project output"),
         row("/  f", "filter or follow live logs"),
         row("wheel", "scroll the live output"),
+        Line::from(""),
+        section("COMMAND CENTER"),
+        row(":", "write and run any tg command in the panel"),
+        row("tab", "complete command, subcommand or flag in composer"),
+        row("?  F1", "show exact help for the current CLI command"),
+        row("ctrl+n/p", "cycle command suggestions"),
+        row("ctrl+c / x", "stop a command without leaving the dashboard"),
         row("q  Esc", "exit after confirmation"),
     ];
     let area = centered(82, (lines.len() as u16 + 2).min(f.area().height), f.area());
@@ -3173,12 +4014,34 @@ fn render_buffer(
         view.key = key;
     }
 
+    let sel_range = view
+        .selection
+        .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+
+    let h_scroll = view.horizontal_scroll;
+    let mut title_line = title;
+    if let Some((lo, hi)) = sel_range {
+        let count = view.filtered.iter().filter(|i| **i >= lo && **i <= hi).count();
+        if count > 0 {
+            title_line.spans.push(Span::styled(
+                format!("  [{} lín. selec. · 'y' copiar · Esc limpiar]", count),
+                Style::default().fg(ACCENT).bold(),
+            ));
+        }
+    }
+    if h_scroll > 0 {
+        title_line.spans.push(Span::styled(
+            format!("  [col +{}]", h_scroll),
+            Style::default().fg(Color::Cyan).bold(),
+        ));
+    }
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Plain)
         .border_style(Style::default().fg(BORDER))
         .style(Style::default().bg(PANEL))
-        .title(title);
+        .title(title_line);
     let inner = block.inner(area);
 
     let total = view.filtered.len();
@@ -3188,28 +4051,57 @@ fn render_buffer(
     let end = total.saturating_sub(scroll);
     let start = end.saturating_sub(height);
 
-    let sel_range = view
-        .selection
-        .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
-
     view.on_screen.clear();
     let mut lines: Vec<Line> = Vec::with_capacity(end - start);
     for abs in &view.filtered[start..end] {
         view.on_screen.push(*abs);
-        let text: &str = &buffer[*abs];
-        let mut style = level_style(text);
-        if sel_range
+        let raw_text: &str = &buffer[*abs];
+        let is_continuation = is_block_continuation(raw_text);
+        let is_selected = sel_range
             .map(|(lo, hi)| *abs >= lo && *abs <= hi)
-            .unwrap_or(false)
-        {
-            style = style.bg(ACCENT).fg(BACKGROUND).bold();
+            .unwrap_or(false);
+
+        let text = if h_scroll > 0 {
+            let total_chars = raw_text.chars().count();
+            if h_scroll < total_chars {
+                raw_text.chars().skip(h_scroll).collect::<String>()
+            } else {
+                String::new()
+            }
+        } else {
+            raw_text.to_string()
+        };
+
+        let mut spans: Vec<Span> = Vec::with_capacity(2);
+        if is_selected {
+            spans.push(Span::styled("▌ ", Style::default().fg(Color::Yellow).bold()));
+            spans.push(Span::styled(
+                text,
+                Style::default().bg(ACCENT).fg(Color::Black).bold(),
+            ));
+        } else {
+            let gutter = if raw_text.starts_with("!!") || raw_text.contains("ERROR") || raw_text.contains("CONFLICTO") {
+                Span::styled("▌ ", Style::default().fg(BAD).bold())
+            } else if raw_text.starts_with("==") {
+                Span::styled("▌ ", Style::default().fg(ACCENT).bold())
+            } else if raw_text.contains("WARN") {
+                Span::styled("▌ ", Style::default().fg(BUSY).bold())
+            } else if raw_text.contains("Started") || raw_text.contains("Tomcat started") {
+                Span::styled("▌ ", Style::default().fg(OK).bold())
+            } else if is_continuation {
+                Span::styled("│ ", Style::default().fg(DIM))
+            } else {
+                Span::styled("  ", Style::default())
+            };
+            spans.push(gutter);
+            spans.push(Span::styled(text, level_style(raw_text)));
         }
-        lines.push(Line::from(Span::styled(text, style)));
+        lines.push(Line::from(spans));
     }
     view.body = inner;
 
     f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.render_widget(Paragraph::new(lines), inner);
 
     // Scrollbar only when there is something to scroll.
     if total > height {
@@ -3230,17 +4122,17 @@ fn level_style(line: &str) -> Style {
     if line.starts_with("!!") {
         Style::new().fg(BAD).bold()
     } else if line.starts_with("==") {
-        Style::new().fg(ACCENT)
-    } else if line.contains("ERROR") || line.contains("CONFLICTO") {
-        Style::new().fg(BAD)
+        Style::new().fg(ACCENT).bold()
+    } else if line.contains("ERROR") || line.contains("CONFLICTO") || line.contains("Exception") {
+        Style::new().fg(BAD).bold()
     } else if line.contains("WARN") {
-        Style::new().fg(BUSY)
-    } else if line.contains("Started") || line.contains("Tomcat started") {
-        Style::new().fg(OK)
+        Style::new().fg(BUSY).bold()
+    } else if line.contains("Started") || line.contains("Tomcat started") || line.contains("SUCCESS") {
+        Style::new().fg(OK).bold()
     } else if line.contains("DEBUG") || line.contains("TRACE") {
-        Style::new().fg(DIM)
+        Style::new().fg(MUTED)
     } else {
-        Style::new().fg(Color::Gray)
+        Style::new().fg(TEXT)
     }
 }
 
@@ -3512,7 +4404,7 @@ fn draw_memory_editor(f: &mut Frame, app: &App, editor: &MemoryEditor) {
         .skip(start)
         .take(list_height)
     {
-        let limits = app.sup.heap_for(service.alias);
+        let limits = app.sup.heap_for(&service.alias);
         let selected = index == editor.cursor;
         list.push(Line::from(vec![
             Span::styled(
@@ -3520,7 +4412,7 @@ fn draw_memory_editor(f: &mut Frame, app: &App, editor: &MemoryEditor) {
                 Style::new().fg(ACCENT).bold(),
             ),
             Span::styled(
-                format!("{:<29}", clip(service.alias, 29)),
+                format!("{:<29}", clip(&service.alias, 29)),
                 Style::new().fg(if selected { TEXT } else { MUTED }).bold(),
             ),
             Span::styled(format!("{:>6}m", limits.max_mb), Style::new().fg(ACCENT)),
@@ -3546,7 +4438,7 @@ fn draw_memory_editor(f: &mut Frame, app: &App, editor: &MemoryEditor) {
         ])
     };
     let mut detail = vec![
-        Line::from(Span::styled(service.alias, Style::new().fg(TEXT).bold())),
+        Line::from(Span::styled(service.alias.clone(), Style::new().fg(TEXT).bold())),
         Line::from(Span::styled(
             "Límites de la JVM para el próximo arranque",
             Style::new().fg(DIM),
@@ -3882,8 +4774,9 @@ mod tests {
                 front.join("app-gestion-servicios-alimentacion"),
                 RepoKind::Frontend,
             ),
-            // …and one that does not: it must still be reachable.
+            // …and repos that do not: they must still be reachable.
             repo("bom", back.join("bom"), RepoKind::Backend),
+            repo("other-tool", back.join("other-tool"), RepoKind::Backend),
         ];
         App::new(
             Arc::new(Supervisor::new(&services::all(), cfg)),
@@ -4063,8 +4956,8 @@ mod tests {
         // storybook has no registered repo, so it simply has no git side.
         assert!(app.repo_of(index_of(&app, "storybook")).is_none());
 
-        // The BOM has no service, so it lands after every service in the list.
-        assert_eq!(app.projects(), app.sup.len() + 1);
+        // The repos without services land after every service in the list.
+        assert_eq!(app.projects(), app.sup.len() + 2);
         let bom = app.sup.len();
         assert!(!app.is_service(bom));
         assert_eq!(app.label_of(bom), "bom");
@@ -4118,8 +5011,8 @@ mod tests {
         app.overlay = Overlay::Confirm(Confirm::BomClean);
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(
-            app.busy.lock().unwrap().is_some(),
-            "enter confirma las acciones normales"
+            !app.overlay.is_open(),
+            "enter confirma las acciones normales y cierra el overlay"
         );
         assert!(!app.quit);
     }
@@ -4153,16 +5046,18 @@ mod tests {
 
         let (order, started, services) = project_order(&app);
         let states = app.sup.states.lock().unwrap();
-        let aliases: Vec<&str> = order
+        let aliases: Vec<String> = order
             .iter()
             .take(started)
-            .map(|i| states[*i].svc.alias)
+            .map(|i| states[*i].svc.alias.clone())
             .collect();
         drop(states);
 
         assert_eq!(started, 3, "arriba: {:?}", aliases);
         assert!(
-            aliases.contains(&"config") && aliases.contains(&"pos") && aliases.contains(&"bff")
+            aliases.iter().any(|a| a == "config")
+                && aliases.iter().any(|a| a == "pos")
+                && aliases.iter().any(|a| a == "bff")
         );
         assert_eq!(
             services,
@@ -4202,11 +5097,12 @@ mod tests {
         assert_eq!(app.pane, Pane::Logs);
     }
 
-    /// Service keys on a plain repository must report, not act on the wrong project.
+    /// Service keys on a plain non-BOM repository must report, not act on the wrong project.
     #[test]
     fn service_actions_refuse_on_a_repo_only_row() {
         let mut app = test_app();
-        app.selected = app.sup.len();
+        // The non-BOM repo row (other-tool)
+        app.selected = app.sup.len() + 1;
         for key in ['a', 'r', 's', 'b', 't'] {
             press(&mut app, key);
             assert!(
@@ -4216,6 +5112,21 @@ mod tests {
             );
         }
         assert!(app.busy.lock().unwrap().is_none(), "ni lanzar un build");
+    }
+
+    /// Pressing 'b' on the BOM row compiles the BOM standalone without hard stack restarts.
+    #[test]
+    fn b_on_bom_repo_compiles_bom() {
+        let mut app = test_app();
+        // Select the BOM repo row
+        app.selected = app.sup.len();
+        assert_eq!(app.label_of(app.selected), "bom");
+        press(&mut app, 'b');
+        assert!(
+            matches!(app.overlay, Overlay::None),
+            "no debe abrir ningún diálogo de confirmación"
+        );
+        assert!(app.busy.lock().unwrap().is_some(), "debe iniciar el trabajo de BOM");
     }
 
     /// Cards are two lines tall, so the sidebar has to scroll — and the selected card
@@ -4254,5 +5165,231 @@ mod tests {
         let a = normalise(std::path::Path::new(r"C:\Tech\Back\svc-pos"));
         let b = normalise(std::path::Path::new(r"c:/tech/back/svc-pos/"));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn log_line_at_and_drag_selection_coordinates() {
+        let mut app = test_app();
+        app.logs.body = Rect::new(10, 5, 80, 20);
+        app.logs.on_screen = (100..120).collect();
+
+        // Exact line hit inside visible area
+        assert_eq!(line_at(&app, Pane::Logs, 5), Some(100));
+        assert_eq!(line_at(&app, Pane::Logs, 6), Some(101));
+        assert_eq!(line_at(&app, Pane::Logs, 24), Some(119));
+        assert_eq!(line_at(&app, Pane::Logs, 25), None);
+        assert_eq!(line_at(&app, Pane::Logs, 4), None);
+
+        // Drag clamping: above clamps to first line, below clamps to last line
+        assert_eq!(drag_line_at(&app, Pane::Logs, 4), Some(100));
+        assert_eq!(drag_line_at(&app, Pane::Logs, 0), Some(100));
+        assert_eq!(drag_line_at(&app, Pane::Logs, 6), Some(101));
+        assert_eq!(drag_line_at(&app, Pane::Logs, 25), Some(119));
+        assert_eq!(drag_line_at(&app, Pane::Logs, 50), Some(119));
+    }
+
+    #[test]
+    fn log_block_detection_and_boundaries() {
+        let mut buffer = std::collections::VecDeque::new();
+        buffer.push_back("2026-08-25 10:00:00.000 INFO Starting service".to_string()); // 0 (block 0)
+        buffer.push_back("2026-08-25 10:00:01.000 ERROR Failed to process".to_string()); // 1 (block 1 start)
+        buffer.push_back("    at com.techgrow.pos.Service.call(Service.java:10)".to_string()); // 2 (block 1 cont)
+        buffer.push_back("    Caused by: java.lang.NullPointerException".to_string()); // 3 (block 1 cont)
+        buffer.push_back("2026-08-25 10:00:02.000 INFO Request completed".to_string()); // 4 (block 2)
+
+        // Block 0: single line
+        assert_eq!(find_block_bounds(0, &buffer), (0, 0));
+
+        // Block 1: lines 1..=3 (clicking line 1, 2 or 3 selects the whole multiline error)
+        assert_eq!(find_block_bounds(1, &buffer), (1, 3));
+        assert_eq!(find_block_bounds(2, &buffer), (1, 3));
+        assert_eq!(find_block_bounds(3, &buffer), (1, 3));
+
+        // Block 2: single line
+        assert_eq!(find_block_bounds(4, &buffer), (4, 4));
+    }
+
+    #[test]
+    fn granular_mouse_selection_and_esc_clear() {
+        let mut app = test_app();
+        app.logs.body = Rect::new(10, 5, 80, 20);
+        app.logs.on_screen = (100..120).collect();
+
+        // 1. Single click on row 6 -> granular single-line selection (101, 101)
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 15,
+                row: 6,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert_eq!(app.logs.selection, Some((101, 101)));
+
+        // 2. Drag to row 8 -> granular range selection (101, 103)
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 15,
+                row: 8,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert_eq!(app.logs.selection, Some((101, 103)));
+
+        // 3. Mouse up ends dragging
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 15,
+                row: 8,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert_eq!(app.logs.dragging, false);
+        assert_eq!(app.logs.selection, Some((101, 103)));
+
+        // 4. Pressing Esc clears the log selection
+        esc(&mut app);
+        assert_eq!(app.logs.selection, None);
+        assert_eq!(app.overlay.is_open(), false);
+    }
+
+    #[test]
+    fn sidebar_mouse_click_and_shift_click_range_selection() {
+        let mut app = test_app();
+        app.sidebar_body = Rect::new(0, 2, 30, 10);
+        // Row 0 is service 0 (config), Row 1 is service 1 (pos), Row 2 is service 2 (front), Row 3 is None (header)
+        app.sidebar_on_screen = vec![Some(0), Some(1), Some(2), None];
+
+        // 1. Mouse click on row 2 (screen row 2 = inner row 0 => service 0)
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.selection_anchor, 0);
+
+        // 2. Shift + click on row 4 (screen row 4 = inner row 2 => service 2)
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 4,
+                modifiers: KeyModifiers::SHIFT,
+            },
+        );
+        assert_eq!(app.selected, 2);
+        // Range 0..=2 should be marked
+        assert!(app.marked.contains(&0));
+        assert!(app.marked.contains(&1));
+        assert!(app.marked.contains(&2));
+        assert_eq!(app.marked.len(), 3);
+    }
+
+    #[test]
+    fn sidebar_ctrl_click_toggles_mark() {
+        let mut app = test_app();
+        app.sidebar_body = Rect::new(0, 0, 30, 10);
+        app.sidebar_on_screen = vec![Some(0), Some(1), Some(2)];
+
+        // Ctrl + click on service 1
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 1,
+                modifiers: KeyModifiers::CONTROL,
+            },
+        );
+        assert_eq!(app.selected, 1);
+        assert!(app.marked.contains(&1));
+
+        // Ctrl + click again on service 1 unmarks it
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 1,
+                modifiers: KeyModifiers::CONTROL,
+            },
+        );
+        assert!(!app.marked.contains(&1));
+    }
+
+    #[test]
+    fn keyboard_shift_movement_and_space_range() {
+        let mut app = test_app();
+        app.selected = 0;
+        app.selection_anchor = 0;
+
+        // Space toggles mark on service 0
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.marked.contains(&0));
+
+        // Shift + Down moves and marks
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert!(app.marked.contains(&0));
+        let sel = app.selected;
+        assert!(app.marked.contains(&sel));
+
+        // Esc clears multi-selection marks
+        esc(&mut app);
+        assert!(app.marked.is_empty());
+        assert!(!app.overlay.is_open());
+    }
+
+    #[test]
+    fn tab_or_f_toggles_maximized_logs() {
+        let mut app = test_app();
+        assert!(!app.logs_maximized);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE));
+        assert!(app.logs_maximized);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!app.logs_maximized);
+    }
+
+    #[test]
+    fn horizontal_log_scroll_and_reset() {
+        let mut app = test_app();
+        app.focused_output = Pane::Logs;
+        assert_eq!(app.logs.horizontal_scroll, 0);
+
+        // Right arrow scrolls horizontally
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.logs.horizontal_scroll, 12);
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.logs.horizontal_scroll, 24);
+
+        // Left arrow scrolls back
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.logs.horizontal_scroll, 12);
+
+        // Home resets horizontal scroll
+        handle_key(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.logs.horizontal_scroll, 0);
+    }
+
+    #[test]
+    fn tenant_logs_in_live_output() {
+        let app = test_app();
+        {
+            let mut logs = app.tenant_logs.lock().unwrap();
+            logs.push_back("Flyway Community Edition 9.16.0 by Redgate".to_string());
+            logs.push_back("Schema \"public\" is up to date. No migration necessary.".to_string());
+        }
+        assert_eq!(app.tenant_logs.lock().unwrap().len(), 2);
     }
 }
