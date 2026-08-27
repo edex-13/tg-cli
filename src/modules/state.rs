@@ -23,6 +23,9 @@ pub struct State {
     /// Optional microservices picked the last time `tg up` asked.
     #[serde(default)]
     pub last_services: Vec<String>,
+    /// Optional microservices per project (e.g. "gastro" -> ["pos", "facturacion"]).
+    #[serde(default)]
+    pub project_services: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl State {
@@ -54,10 +57,28 @@ impl State {
         Ok(())
     }
 
+    /// Get remembered optional services for current project (or global fallback).
+    pub fn last_services_for(&self, project: Option<&str>) -> Vec<String> {
+        if let Some(proj) = project {
+            if let Some(svcs) = self.project_services.get(proj) {
+                return svcs.clone();
+            }
+        }
+        self.last_services.clone()
+    }
+
     /// Persist the optional services chosen for `tg up`, keeping the repo memory intact.
     pub fn remember_services(names: &[String]) {
+        Self::remember_services_for(None, names);
+    }
+
+    /// Persist the optional services chosen for `tg up` for a specific project.
+    pub fn remember_services_for(project: Option<&str>, names: &[String]) {
         let mut st = Self::load();
         st.last_services = names.to_vec();
+        if let Some(proj) = project {
+            st.project_services.insert(proj.to_string(), names.to_vec());
+        }
         let _ = st.save();
     }
 

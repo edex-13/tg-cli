@@ -150,9 +150,8 @@ fn others(ctx: &AppContext) -> Result<()> {
     }
 }
 
-/// Ask just enough to launch. The common case — the mandatory core plus whatever
-/// optional services you picked last time — is the first entry.
 fn up_menu_args() -> Result<UpArgs> {
+    const LAST: &str = "los del último uso (core + opcionales previos)";
     const PICK: &str = "obligatorios + elegir opcionales";
     const CORE: &str = "solo los obligatorios";
     const ALL: &str = "todos los servicios";
@@ -160,17 +159,22 @@ fn up_menu_args() -> Result<UpArgs> {
 
     let pick = select::pick_one(
         "¿Qué levanto?",
-        vec![PICK.into(), CORE.into(), ALL.into(), ONE.into()],
+        vec![LAST.into(), PICK.into(), CORE.into(), ALL.into(), ONE.into()],
     )?;
 
     let mut args = UpArgs::default();
     match pick.as_str() {
+        LAST => args.last = true,
         CORE => args.core = true,
         ALL => args.all = true,
         ONE => {
+            let mut choices = crate::modules::services::names();
+            if !choices.iter().any(|c| c == "bom") {
+                choices.push("bom".into());
+            }
             let svc = select::pick_one(
                 "¿Cuál?",
-                up_cmd::SERVICES.iter().map(|s| s.to_string()).collect(),
+                choices,
             )?;
             args.service = Some(svc);
         }

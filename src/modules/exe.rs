@@ -8,7 +8,7 @@
 //! So candidates are probed against `PATH` ourselves and the full path is handed to
 //! `Command`, which removes the ambiguity entirely.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Extensions worth trying when the caller gives a bare name.
@@ -18,6 +18,22 @@ fn cache() -> &'static Mutex<std::collections::HashMap<String, Option<PathBuf>>>
     static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Option<PathBuf>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Resolve candidate in the context of an optional working directory first (for wrappers
+/// like `mvnw.cmd`), then on `PATH` and well-known tool locations.
+pub fn resolve_in(dir: Option<&Path>, candidates: &[&str]) -> Option<PathBuf> {
+    if let Some(d) = dir {
+        for name in candidates {
+            for ext in EXTS {
+                let candidate = d.join(format!("{}{}", name, ext));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    resolve(candidates)
 }
 
 /// First candidate that exists on `PATH`, as a full path. Results are cached: the
@@ -35,8 +51,29 @@ pub fn resolve(candidates: &[&str]) -> Option<PathBuf> {
 }
 
 fn lookup(candidates: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+
+    // Fallback well-known paths for tools on Windows (e.g. Maven)
+    for env_var in ["MAVEN_HOME", "M2_HOME"] {
+        if let Some(val) = std::env::var_os(env_var) {
+            let p = PathBuf::from(val).join("bin");
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for known in [
+        r"C:\tools\apache-maven-3.9.9\bin",
+        r"C:\tools\apache-maven\bin",
+        r"C:\Program Files\apache-maven\bin",
+    ] {
+        let p = PathBuf::from(known);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
 
     for name in candidates {
         // An absolute path given by the caller wins as-is.

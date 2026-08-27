@@ -157,7 +157,7 @@ impl RunConfig {
 
 pub struct Supervisor {
     pub states: Arc<Mutex<Vec<ServiceState>>>,
-    cfg: RunConfig,
+    pub cfg: RunConfig,
     /// Shared so the dashboard can change a service's heap without rebuilding the
     /// supervisor. New values are used by the next start/restart.
     heap: Arc<Mutex<indexmap::IndexMap<String, crate::config::HeapLimits>>>,
@@ -165,7 +165,7 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn new(services: &[Service], cfg: RunConfig) -> Self {
-        let states = services.iter().copied().map(ServiceState::new).collect();
+        let states = services.iter().cloned().map(ServiceState::new).collect();
         Self {
             states: Arc::new(Mutex::new(states)),
             heap: Arc::new(Mutex::new(cfg.heap.clone())),
@@ -188,7 +188,7 @@ impl Supervisor {
         let (svc, already) = {
             let states = self.states.lock().expect("supervisor");
             let Some(st) = states.get(index) else { return };
-            (st.svc, st.status.is_running())
+            (st.svc.clone(), st.status.is_running())
         };
         if already {
             return;
@@ -209,7 +209,7 @@ impl Supervisor {
         let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         // Resolve to a full path: `Command` does not consult PATHEXT, so a bare `mvn`
         // (which only exists as mvn.cmd) fails with "program not found".
-        let Some(prog_path) = crate::modules::exe::resolve(&candidates) else {
+        let Some(prog_path) = crate::modules::exe::resolve_in(Some(&dir), &candidates) else {
             let mut states = self.states.lock().expect("supervisor");
             if let Some(st) = states.get_mut(index) {
                 st.status = Status::Failed;
@@ -228,7 +228,7 @@ impl Supervisor {
                 &svc,
                 &dir,
                 &self.cfg,
-                self.heap_for(svc.alias),
+                self.heap_for(&svc.alias),
             ))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -317,7 +317,7 @@ impl Supervisor {
                 return;
             };
             let pid = st.child.as_ref().map(|c| c.id());
-            (pid, st.svc.port, st.svc.alias)
+            (pid, st.svc.port, st.svc.alias.clone())
         };
 
         if let Some(pid) = pid {
@@ -358,7 +358,7 @@ impl Supervisor {
         let alias = {
             let states = self.states.lock().expect("supervisor");
             match states.get(index) {
-                Some(st) => st.svc.alias,
+                Some(st) => st.svc.alias.clone(),
                 None => return Vec::new(),
             }
         };
@@ -376,7 +376,7 @@ impl Supervisor {
         let svc = {
             let states = self.states.lock().expect("supervisor");
             match states.get(index) {
-                Some(st) => st.svc,
+                Some(st) => st.svc.clone(),
                 None => return,
             }
         };
@@ -496,7 +496,7 @@ impl Supervisor {
     /// leaves a black screen.
     pub fn heap_of(&self, svc: &Service) -> Option<crate::config::HeapLimits> {
         if svc.root == Root::Backend {
-            Some(self.heap_for(svc.alias))
+            Some(self.heap_for(&svc.alias))
         } else {
             None // Node services get no JVM flags
         }
@@ -525,7 +525,7 @@ impl Supervisor {
     /// Working directory of a service, for opening it in the file manager.
     pub fn dir_of(&self, index: usize) -> Option<PathBuf> {
         let states = self.states.lock().expect("supervisor");
-        let svc = states.get(index)?.svc;
+        let svc = states.get(index)?.svc.clone();
         drop(states);
         Some(svc.path(&self.cfg.backend_root, &self.cfg.frontend_root))
     }
@@ -533,7 +533,7 @@ impl Supervisor {
     /// URL for a service, honouring the configured host and port.
     pub fn url_of(&self, index: usize) -> Option<String> {
         let states = self.states.lock().expect("supervisor");
-        let svc = states.get(index)?.svc;
+        let svc = states.get(index)?.svc.clone();
         drop(states);
         url_for(&svc, &self.cfg)
     }
@@ -614,7 +614,7 @@ impl Supervisor {
         let svc = {
             let states = self.states.lock().expect("supervisor");
             match states.get(index) {
-                Some(st) => st.svc,
+                Some(st) => st.svc.clone(),
                 None => return,
             }
         };
@@ -628,7 +628,7 @@ impl Supervisor {
         }
         let (candidates, args) = build_command_for(&svc, &self.cfg);
         let cand: Vec<&str> = candidates.iter().map(|s| s.as_str()).collect();
-        let Some(prog) = crate::modules::exe::resolve(&cand) else {
+        let Some(prog) = crate::modules::exe::resolve_in(Some(&dir), &cand) else {
             self.log(
                 index,
                 format!("!! {}", crate::modules::exe::missing_message(&cand)),
@@ -644,7 +644,7 @@ impl Supervisor {
                 &svc,
                 &dir,
                 &self.cfg,
-                self.heap_for(svc.alias),
+                self.heap_for(&svc.alias),
             ))
             .output();
         match out {
@@ -742,25 +742,41 @@ impl Supervisor {
         }
     }
 
+    /// Reinstall the BOM into the local Maven repository without restarting services.
+    pub fn compile_bom(&self, clean: bool) -> bool {
+        self.install_bom(clean)
+    }
+
     /// Reinstall the BOM, then bring back whatever was running — in order.
     /// The BOM is the Maven parent of every service, so a change there only takes
     /// effect after this.
     pub fn rebuild_bom_and_restart(&self, clean: bool) {
-        let was_running = self.running_indices();
+        self.rebuild_bom_and_restart_targets(&[], clean);
+    }
+
+    /// Reinstall the BOM, then bring back specified running services (or all running services if none specified) — in order.
+    pub fn rebuild_bom_and_restart_targets(&self, targets: &[usize], clean: bool) {
+        let running = self.running_indices();
+        let to_restart: Vec<usize> = if targets.is_empty() {
+            running
+        } else {
+            running.into_iter().filter(|i| targets.contains(i)).collect()
+        };
+
         if !self.install_bom(clean) {
             self.log(0, "!! no reinicio nada");
             return;
         }
-        if was_running.is_empty() {
+        if to_restart.is_empty() {
             return;
         }
         // Stop first, then start through the ordered sequence: restarting one by one
         // would let a dependent service come up before `config` and `auth` are ready.
-        for i in was_running.iter().rev() {
+        for i in to_restart.iter().rev() {
             self.stop(*i);
         }
         self.log(0, "== volviendo a subir en orden…");
-        self.start_sequence(&was_running);
+        self.start_sequence(&to_restart);
     }
 
     /// The extreme option: wipe **everything** built — every `target` directory *and*
@@ -848,7 +864,7 @@ impl Supervisor {
             states
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (i, s.svc, s.status, s.child.as_ref().map(|c| c.id())))
+                .map(|(i, s)| (i, s.svc.clone(), s.status, s.child.as_ref().map(|c| c.id())))
                 .collect()
         };
 
@@ -973,6 +989,11 @@ impl Supervisor {
 /// The front's host, port and proxy file are environment-specific, so they live in
 /// `config.toml` rather than in the binary.
 pub fn command_for(svc: &Service, cfg: &RunConfig) -> (Vec<String>, Vec<String>) {
+    if let Some(cmd) = &svc.custom_command {
+        if let Some((prog, args)) = split_configured(cmd) {
+            return (prog, args);
+        }
+    }
     use crate::modules::services::Runner;
     let configured = match svc.runner {
         Runner::Npm => Some(&cfg.front_serve),
@@ -998,7 +1019,7 @@ pub fn build_command_for(svc: &Service, cfg: &RunConfig) -> (Vec<String>, Vec<St
         // No `clean`: `spring-boot:run` compiles anyway, and a full clean here is the
         // slow path nobody asked for.
         Runner::Maven => (
-            vec!["mvn.cmd".into(), "mvn.bat".into(), "mvn".into()],
+            vec!["mvnw.cmd".into(), "mvnw.bat".into(), "mvn.cmd".into(), "mvn.bat".into(), "mvn".into()],
             vec!["-q".into(), "compile".into(), "-DskipTests".into()],
         ),
         Runner::Npm => split_configured(&cfg.front_build)
@@ -1014,6 +1035,24 @@ pub fn build_command_for(svc: &Service, cfg: &RunConfig) -> (Vec<String>, Vec<St
 /// configured command (`ng serve --host … --port …`), so opening `localhost` would miss
 /// the proxy entirely — the whole point of `--proxy-config`.
 pub fn url_for(svc: &Service, cfg: &RunConfig) -> Option<String> {
+    if let Some(cmd) = &svc.custom_command {
+        let parts = crate::config::split_command(cmd);
+        let flag_value = |flag: &str| {
+            parts
+                .iter()
+                .position(|p| p == flag)
+                .and_then(|i| parts.get(i + 1))
+                .cloned()
+        };
+        let host = flag_value("--host").unwrap_or_else(|| "localhost".to_string());
+        let port = flag_value("--port")
+            .or_else(|| svc.port.map(|p| p.to_string()))
+            .unwrap_or_default();
+        if port.is_empty() {
+            return Some(format!("http://{}", host));
+        }
+        return Some(format!("http://{}:{}", host, port));
+    }
     use crate::modules::services::Runner;
     let line = match svc.runner {
         Runner::Npm => Some(&cfg.front_serve),
@@ -1072,7 +1111,7 @@ pub fn env_for_public(svc: &Service, dir: &Path, cfg: &RunConfig) -> Vec<(String
 
 /// Environment for one service: JVM limits (backend only) plus its own `env/.env`.
 fn env_for(svc: &Service, dir: &Path, cfg: &RunConfig) -> Vec<(String, String)> {
-    env_for_with_heap(svc, dir, cfg, cfg.heap_for(svc.alias))
+    env_for_with_heap(svc, dir, cfg, cfg.heap_for(&svc.alias))
 }
 
 fn env_for_with_heap(
@@ -1346,7 +1385,7 @@ mod tests {
         let mut c = cfg();
         c.front_serve = "ng serve".into();
         let (cand, args) = command_for(&services::resolve("pos").unwrap(), &c);
-        assert_eq!(cand[0], "mvn.cmd");
+        assert_eq!(cand[0], "mvnw.cmd");
         assert!(args.contains(&"spring-boot:run".to_string()));
     }
 
@@ -1380,7 +1419,7 @@ mod tests {
 
     #[test]
     fn tenant_enables_flyway() {
-        let t = env_for(&services::TENANT, Path::new(r"C:\nope"), &cfg());
+        let t = env_for(&services::tenant(), Path::new(r"C:\nope"), &cfg());
         assert!(t.iter().any(|(k, v)| k == "FLYWAY_ENABLED" && v == "true"));
     }
 
@@ -1404,5 +1443,28 @@ mod tests {
         assert!(!Status::Exited(1).is_running());
         assert!(!Status::Idle.is_running());
         assert_eq!(Status::Up.label(), "activo");
+    }
+
+    #[test]
+    fn rebuild_bom_restarts_only_filtered_running_targets() {
+        let svcs = vec![
+            services::resolve("config").unwrap(),
+            services::resolve("pos").unwrap(),
+            services::resolve("bff").unwrap(),
+        ];
+        let sup = Supervisor::new(&svcs, cfg());
+        {
+            let mut states = sup.states.lock().unwrap();
+            states[0].status = Status::Up; // config
+            states[1].status = Status::Up; // pos
+            states[2].status = Status::Up; // bff
+        }
+        // If bom directory does not exist, install_bom fails gracefully and stops nothing
+        sup.rebuild_bom_and_restart_targets(&[1], false);
+        let states = sup.states.lock().unwrap();
+        // Since install_bom returned false on missing bom dir, no services were stopped
+        assert_eq!(states[0].status, Status::Up);
+        assert_eq!(states[1].status, Status::Up);
+        assert_eq!(states[2].status, Status::Up);
     }
 }

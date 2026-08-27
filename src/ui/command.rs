@@ -52,10 +52,13 @@ pub fn parse(input: &str) -> Result<Vec<String>> {
     let canonical = canonical_command(command);
     if canonical == "up" {
         let up_arguments = &arguments[command_index + 1..];
-        if up_arguments.len() == 1 && up_arguments[0].eq_ignore_ascii_case("tenant") {
+        if up_arguments.len() == 1
+            && (up_arguments[0].eq_ignore_ascii_case("tenant")
+                || up_arguments[0].eq_ignore_ascii_case("bom"))
+        {
             return Ok(arguments);
         }
-        bail!("`up` no está disponible aquí; dentro del panel solo está disponible `tg up tenant`");
+        bail!("`up` no está disponible aquí; dentro del panel solo está disponible `tg up tenant` o `tg up bom`");
     }
     if !DASHBOARD_COMMANDS.contains(&canonical.as_str()) {
         bail!(
@@ -88,15 +91,22 @@ pub fn complete(input: &str) -> Vec<Completion> {
         tokens.pop().unwrap_or_default()
     };
     if tokens.len() == 1 && canonical_command(&tokens[0]) == "up" {
-        return if "tenant".starts_with(&prefix.to_ascii_lowercase()) {
-            vec![Completion {
+        let mut comps = Vec::new();
+        if "tenant".starts_with(&prefix.to_ascii_lowercase()) {
+            comps.push(Completion {
                 value: "tenant".into(),
                 label: "tenant".into(),
                 description: "ejecutar migraciones/init en el panel".into(),
-            }]
-        } else {
-            Vec::new()
-        };
+            });
+        }
+        if "bom".starts_with(&prefix.to_ascii_lowercase()) {
+            comps.push(Completion {
+                value: "bom".into(),
+                label: "bom".into(),
+                description: "compilar e instalar el BOM en ~/.m2".into(),
+            });
+        }
+        return comps;
     }
     let path = command_path(&tokens);
     let command = command_for_path(&path);
@@ -306,14 +316,16 @@ mod tests {
     }
 
     #[test]
-    fn allows_only_tenant_as_an_embedded_up_command() {
+    fn allows_only_tenant_and_bom_as_embedded_up_commands() {
         assert_eq!(parse("up tenant").unwrap(), ["up", "tenant"]);
+        assert_eq!(parse("up bom").unwrap(), ["up", "bom"]);
         assert!(parse("up --all").is_err());
         assert!(complete("up ").iter().any(|item| item.value == "tenant"));
+        assert!(complete("up ").iter().any(|item| item.value == "bom"));
     }
 
     #[test]
-    fn rejects_embedded_up_except_tenant() {
+    fn rejects_embedded_up_except_tenant_and_bom() {
         let error = parse("up").unwrap_err().to_string();
         assert!(error.contains("no está disponible"));
     }

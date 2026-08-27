@@ -10,6 +10,7 @@ pub mod exe;
 pub mod ansi;
 pub mod targets;
 pub mod services;
+pub mod project_config;
 pub mod ports;
 pub mod health;
 pub mod supervisor;
