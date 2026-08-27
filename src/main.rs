@@ -9,6 +9,7 @@ use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Command};
 use context::AppContext;
+use modules::services;
 
 fn main() {
     if let Err(err) = run() {
@@ -19,7 +20,19 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let ctx = AppContext::new(cli.dry_run, cli.yes);
+
+    let project_override = cli.project.as_deref();
+    let discovered = services::init(project_override)?;
+    if let Some(ref path) = discovered {
+        let name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("proyecto");
+        ui::print::info(format!("Proyecto: {}", name));
+    }
+
+    let ctx = AppContext::new_with_project(cli.dry_run, cli.yes, project_override);
 
     if cli.dry_run {
         ui::print::dry_run_banner();

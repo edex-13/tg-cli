@@ -165,8 +165,7 @@ fn default_tasks() -> Vec<TaskDef> {
 }
 
 fn default_front_serve() -> String {
-    "ng serve --host techgrow.techgrowgastro.com --port 4200 --proxy-config .\\proxy.conf.local.json"
-        .to_string()
+    "ng serve".to_string()
 }
 
 fn default_front_build() -> String {
@@ -322,7 +321,8 @@ mod tests {
 
     #[test]
     fn splits_the_real_front_command() {
-        let parts = split_command(&default_front_serve());
+        let cmd = "ng serve --host techgrow.techgrowgastro.com --port 4200 --proxy-config proxy.conf.local.json";
+        let parts = split_command(cmd);
         assert_eq!(parts[0], "ng");
         assert!(parts.contains(&"--host".to_string()));
         assert!(parts.contains(&"techgrow.techgrowgastro.com".to_string()));
@@ -347,6 +347,49 @@ mod tests {
     fn empty_command_yields_nothing() {
         assert!(split_command("").is_empty());
         assert!(split_command("   ").is_empty());
+    }
+
+    #[test]
+    fn project_config_populates_repos_and_resolves_cleanly() {
+        let mut cfg = Config::default();
+        let mut pcfg = crate::modules::project_config::ProjectConfig::default();
+        pcfg.name = Some("demo".into());
+        pcfg.git.dev_branch = Some("main".into());
+        pcfg.services.insert(
+            "auth".into(),
+            crate::modules::project_config::ServiceConfig {
+                dir: "servidor-autenticacion".into(),
+                runner: crate::modules::services::Runner::Maven,
+                ..Default::default()
+            },
+        );
+        pcfg.services.insert(
+            "front".into(),
+            crate::modules::project_config::ServiceConfig {
+                dir: "app-front".into(),
+                runner: crate::modules::services::Runner::Npm,
+                ..Default::default()
+            },
+        );
+
+        let root = PathBuf::from(r"C:\workspace\demo");
+        cfg.apply_project_config(&pcfg, &root);
+
+        assert_eq!(cfg.dev_branch, "main");
+        assert_eq!(cfg.repos.len(), 2);
+
+        // Resolves by alias
+        let r_auth = cfg.resolve_one("auth").unwrap();
+        assert_eq!(r_auth.name, "auth");
+        assert_eq!(r_auth.path, root.join("servidor-autenticacion"));
+        assert_eq!(r_auth.kind, RepoKind::Backend);
+
+        // Resolves by directory name
+        let r_auth_dir = cfg.resolve_one("servidor-autenticacion").unwrap();
+        assert_eq!(r_auth_dir.name, "auth");
+
+        let r_front = cfg.resolve_one("front").unwrap();
+        assert_eq!(r_front.kind, RepoKind::Frontend);
     }
 }
 
@@ -386,10 +429,113 @@ impl Config {
         Ok(path)
     }
 
+    /// Enriches/overrides global config with product-level `tg.toml` configuration.
+    pub fn apply_project_config(
+        &mut self,
+        pcfg: &crate::modules::project_config::ProjectConfig,
+        root: &Path,
+    ) {
+        self.backend_root = root.to_path_buf();
+        self.frontend_root = root.to_path_buf();
+
+        if let Some(ref b) = pcfg.git.dev_branch {
+            self.dev_branch = b.clone();
+        }
+        if let Some(ref r) = pcfg.git.remote {
+            self.remote = r.clone();
+        }
+        if let Some(ref m) = pcfg.git.mr_target {
+            self.mr_target = Some(m.clone());
+        }
+
+        let mut project_repos = Vec::new();
+
+        // 1. Repos from services defined in tg.toml
+        for (alias, svc) in &pcfg.services {
+            let dir_name = if svc.dir.is_empty() {
+                alias.as_str()
+            } else {
+                svc.dir.as_str()
+            };
+            let path = root.join(dir_name);
+            let kind = match svc.runner {
+                crate::modules::services::Runner::Npm
+                | crate::modules::services::Runner::Storybook => RepoKind::Frontend,
+                _ => RepoKind::Backend,
+            };
+            project_repos.push(RepoEntry {
+                name: alias.clone(),
+                path,
+                kind,
+            });
+        }
+
+        // 2. Explicit extra repos defined in tg.toml
+        for (name, repo_cfg) in &pcfg.repos {
+            let dir_name = if repo_cfg.dir.is_empty() {
+                name.as_str()
+            } else {
+                repo_cfg.dir.as_str()
+            };
+            let path = root.join(dir_name);
+            if !project_repos
+                .iter()
+                .any(|r| r.name.eq_ignore_ascii_case(name) || r.path == path)
+            {
+                project_repos.push(RepoEntry {
+                    name: name.clone(),
+                    path,
+                    kind: repo_cfg.kind,
+                });
+            }
+        }
+
+        // 3. Auto-discover any other subdirectories with .git in root (e.g. bom, tenant)
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join(".git").exists() {
+                    let dir_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if dir_name.starts_with('.') {
+                        continue;
+                    }
+                    if !project_repos.iter().any(|r| r.path == path) {
+                        let name = if let Some(stripped) = dir_name.strip_prefix("servicio-") {
+                            stripped.to_string()
+                        } else if let Some(stripped) = dir_name.strip_prefix("svc-") {
+                            stripped.to_string()
+                        } else {
+                            dir_name.clone()
+                        };
+                        let kind = if path.join("package.json").exists() {
+                            RepoKind::Frontend
+                        } else {
+                            RepoKind::Backend
+                        };
+                        project_repos.push(RepoEntry { name, path, kind });
+                    }
+                }
+            }
+        }
+
+        if !project_repos.is_empty() {
+            self.repos = project_repos;
+        }
+    }
+
     pub fn repo_by_name(&self, name: &str) -> Option<&RepoEntry> {
-        self.repos
-            .iter()
-            .find(|r| r.name.eq_ignore_ascii_case(name))
+        self.repos.iter().find(|r| {
+            r.name.eq_ignore_ascii_case(name)
+                || r.path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .map(|d| d.eq_ignore_ascii_case(name))
+                    .unwrap_or(false)
+        })
     }
 
     pub fn select_repos<'a>(&'a self, names: &[String]) -> Vec<&'a RepoEntry> {
@@ -417,7 +563,14 @@ impl Config {
         let hits: Vec<&RepoEntry> = self
             .repos
             .iter()
-            .filter(|r| r.name.to_ascii_lowercase().contains(&lower))
+            .filter(|r| {
+                r.name.to_ascii_lowercase().contains(&lower)
+                    || r.path
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .map(|d| d.to_ascii_lowercase().contains(&lower))
+                        .unwrap_or(false)
+            })
             .collect();
         match hits.len() {
             1 => Ok(hits[0]),

@@ -28,6 +28,10 @@ pub struct Cli {
     #[arg(long, short = 'y', global = true)]
     pub yes: bool,
 
+    /// Ruta al archivo tg.toml o al directorio del proyecto
+    #[arg(long, global = true)]
+    pub project: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -235,6 +239,10 @@ pub struct UpArgs {
     #[arg(long)]
     pub core: bool,
 
+    /// Usar la selección de servicios del último uso (core + opcionales previos)
+    #[arg(short = 'l', long = "last")]
+    pub last: bool,
+
     /// Los obligatorios más estos (ej. --with pos,facturacion)
     #[arg(long, value_delimiter = ',', value_name = "SERVICIOS")]
     pub with: Option<Vec<String>>,
@@ -276,6 +284,7 @@ impl Default for UpArgs {
             service: None,
             all: false,
             core: false,
+            last: false,
             with: None,
             only: None,
             max_heap_mb: None,

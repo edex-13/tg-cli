@@ -210,6 +210,9 @@ pub fn run(ctx: &AppContext) -> Result<()> {
             Config::default_path()?.display()
         ));
         print::info(format!("repos que se guardarían: {}", cfg.repos.len()));
+        if let Ok(cwd) = std::env::current_dir() {
+            check_and_offer_tg_toml(ctx, &cwd)?;
+        }
         return Ok(());
     }
 
@@ -220,6 +223,135 @@ pub fn run(ctx: &AppContext) -> Result<()> {
     if !name.is_empty() {
         print::info(format!("¡Listo, {}! Ya puedes usar tg.", name));
     }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        check_and_offer_tg_toml(ctx, &cwd)?;
+    }
+
+    Ok(())
+}
+
+/// Derive service alias from a directory name (e.g. `svc-servidor-configuracion` -> `configuracion`).
+pub fn derive_alias(dir_name: &str) -> String {
+    let mut alias = dir_name;
+    if let Some(rest) = alias.strip_prefix("svc-") {
+        alias = rest;
+    } else if let Some(rest) = alias.strip_prefix("app-") {
+        alias = rest;
+    } else if let Some(rest) = alias.strip_prefix("servicio-") {
+        alias = rest;
+    } else if let Some(rest) = alias.strip_prefix("servidor-") {
+        alias = rest;
+    }
+
+    if let Some(rest) = alias.strip_prefix("servidor-") {
+        alias = rest;
+    } else if let Some(rest) = alias.strip_prefix("servicio-") {
+        alias = rest;
+    }
+
+    alias.to_string()
+}
+
+/// Generate TOML content for a product's tg.toml with detected services.
+pub fn generate_tg_toml(product_name: &str, detected: &[(String, String, &'static str)]) -> String {
+    let mut toml = String::new();
+    toml.push_str(&format!("name = \"{}\"\n\n", product_name));
+    for (alias, dir_name, runner) in detected {
+        toml.push_str(&format!("[services.{}]\n", alias));
+        toml.push_str(&format!("dir = \"{}\"\n", dir_name));
+        toml.push_str(&format!("runner = \"{}\"\n", runner));
+        toml.push_str("core = false\n");
+        toml.push_str("gate = false\n\n");
+    }
+    toml
+}
+
+/// Check if cwd contains service subdirectories and offer to generate `tg.toml`.
+fn check_and_offer_tg_toml(ctx: &AppContext, cwd: &Path) -> Result<()> {
+    let mut detected: Vec<(String, String, &'static str)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(cwd) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let is_service_dir = name.starts_with("svc-")
+                || name.starts_with("servicio-")
+                || name.starts_with("servidor-")
+                || name.starts_with("app-")
+                || name.starts_with("tg-");
+            if is_service_dir {
+                let alias = derive_alias(name);
+                let runner = if name.starts_with("app-")
+                    || name.starts_with("tg-")
+                    || name.contains("front")
+                    || name.contains("ui")
+                {
+                    "npm"
+                } else {
+                    "maven"
+                };
+                detected.push((alias, name.to_string(), runner));
+            }
+        }
+    }
+    detected.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if detected.is_empty() {
+        return Ok(());
+    }
+
+    print::section("Directorio de producto detectado");
+    let product_name = cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("producto");
+    print::info(format!(
+        "Detecté {} servicio(s) en este directorio (`{}`):",
+        detected.len(),
+        product_name
+    ));
+    for (alias, dir, runner) in &detected {
+        print::step(format!("• {}", alias), format!("{} ({})", dir, runner));
+    }
+
+    let tg_toml_path = cwd.join("tg.toml");
+    let exists = tg_toml_path.exists();
+
+    let should_generate = if exists {
+        ctx.confirm(
+            "Ya existe un `tg.toml` en este directorio. ¿Deseas sobrescribirlo?",
+            false,
+        )?
+    } else {
+        ctx.confirm("¿Deseas generar `tg.toml` para este producto?", true)?
+    };
+
+    if !should_generate {
+        return Ok(());
+    }
+
+    let toml_content = generate_tg_toml(product_name, &detected);
+
+    println!("\n{}", "─── tg.toml generado ───".dimmed());
+    println!("{}", toml_content.trim());
+    println!("{}\n", "────────────────────────".dimmed());
+
+    if ctx.dry_run {
+        print::dry_run(format!("se escribiría {}", tg_toml_path.display()));
+        return Ok(());
+    }
+
+    let confirm_write = ctx.confirm("¿Confirmas la creación de este tg.toml?", true)?;
+    if confirm_write {
+        std::fs::write(&tg_toml_path, toml_content)?;
+        print::success(format!("archivo guardado en {}", tg_toml_path.display()));
+    }
+
     Ok(())
 }
 
@@ -229,4 +361,37 @@ fn whoami_guess() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_aliases_cleanly() {
+        assert_eq!(derive_alias("svc-servidor-configuracion"), "configuracion");
+        assert_eq!(derive_alias("svc-servicio-usuarios"), "usuarios");
+        assert_eq!(derive_alias("svc-pos"), "pos");
+        assert_eq!(derive_alias("svc-bff-web"), "bff-web");
+        assert_eq!(
+            derive_alias("app-gestion-servicios-alimentacion"),
+            "gestion-servicios-alimentacion"
+        );
+        assert_eq!(derive_alias("tg-ui-angular"), "tg-ui-angular");
+    }
+
+    #[test]
+    fn generates_parseable_tg_toml() {
+        let detected = vec![
+            ("configuracion".to_string(), "svc-servidor-configuracion".to_string(), "maven"),
+            ("front".to_string(), "app-front".to_string(), "npm"),
+        ];
+        let content = generate_tg_toml("empresas", &detected);
+        let parsed: crate::modules::project_config::ProjectConfig = toml::from_str(&content).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("empresas"));
+        assert_eq!(parsed.services.len(), 2);
+        assert_eq!(parsed.services["configuracion"].dir, "svc-servidor-configuracion");
+        assert_eq!(parsed.services["configuracion"].runner, crate::modules::services::Runner::Maven);
+        assert_eq!(parsed.services["front"].runner, crate::modules::services::Runner::Npm);
+    }
 }
