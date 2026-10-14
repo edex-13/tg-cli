@@ -350,7 +350,7 @@ fn build_bom(root: &Path, force_clean: bool) -> Result<()> {
         cmd.arg("clean");
     }
     let status = cmd
-        .args(["install", "-Dmaven.test.skip=true", "-q"])
+        .args(bom_install_args())
         .current_dir(&bom)
         // Maven needs more room than the services it builds.
         .env("JAVA_TOOL_OPTIONS", "-Xmx1024m -Xms256m")
@@ -358,7 +358,7 @@ fn build_bom(root: &Path, force_clean: bool) -> Result<()> {
         .context("no pude ejecutar maven para el BOM")?;
     if !status.success() {
         return Err(anyhow!(
-            "falló la instalación del BOM. A mano: cd {} && mvn install -DskipTests",
+            "falló la instalación del BOM. A mano: cd {} && mvn install -T1C -DskipTests",
             bom.display()
         ));
     }
@@ -367,6 +367,14 @@ fn build_bom(root: &Path, force_clean: bool) -> Result<()> {
         started.elapsed().as_secs_f64()
     ));
     Ok(())
+}
+
+/// Arguments for the BOM build. `-T1C` runs the reactor with one thread per core:
+/// the BOM has ~9 modules that otherwise build strictly one after another, and
+/// the reactor already orders them by dependency. If a plugin ever proves not
+/// thread-safe (build failure), revert to sequential and record it in PERF.
+fn bom_install_args() -> [&'static str; 5] {
+    ["install", "-T", "1C", "-Dmaven.test.skip=true", "-q"]
 }
 
 /// True when any source file is newer than the newest built jar, or when any submodule is missing its jar.
@@ -610,6 +618,18 @@ mod tests {
         std::fs::write(tmp.join("common").join("target").join("common.jar"), "x").unwrap();
         assert!(!bom_is_stale(&tmp));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bom_build_uses_parallel_reactor() {
+        let args = bom_install_args();
+        assert!(args.contains(&"install"));
+        assert!(
+            args.contains(&"-T") && args.contains(&"1C"),
+            "el BOM debe compilarse en paralelo, args: {:?}",
+            args
+        );
+        assert!(args.contains(&"-Dmaven.test.skip=true"));
     }
 
     #[test]

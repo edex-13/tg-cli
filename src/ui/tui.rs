@@ -84,6 +84,86 @@ impl Pane {
     }
 }
 
+/// Which pane has keyboard navigation focus in the main dashboard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FocusPane {
+    #[default]
+    Projects,
+    Logs,
+    Activity,
+}
+
+/// Commands displayed in the interactive bottom bar, navigable with arrow keys.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BottomCmd {
+    Restart,
+    Start,
+    Stop,
+    Build,
+    Clear,
+    Follow,
+    Tasks,
+    Bom,
+    Memory,
+    Cli,
+    Help,
+}
+
+impl BottomCmd {
+    pub const ALL: &'static [BottomCmd] = &[
+        BottomCmd::Restart,
+        BottomCmd::Start,
+        BottomCmd::Stop,
+        BottomCmd::Build,
+        BottomCmd::Clear,
+        BottomCmd::Follow,
+        BottomCmd::Tasks,
+        BottomCmd::Bom,
+        BottomCmd::Memory,
+        BottomCmd::Cli,
+        BottomCmd::Help,
+    ];
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            BottomCmd::Restart => "r",
+            BottomCmd::Start => "a",
+            BottomCmd::Stop => "s",
+            BottomCmd::Build => "b",
+            BottomCmd::Clear => "l",
+            BottomCmd::Follow => "f",
+            BottomCmd::Tasks => "t",
+            BottomCmd::Bom => "B",
+            BottomCmd::Memory => "m",
+            BottomCmd::Cli => ":",
+            BottomCmd::Help => "?",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BottomCmd::Restart => "Reiniciar",
+            BottomCmd::Start => "Arrancar",
+            BottomCmd::Stop => "Parar",
+            BottomCmd::Build => "Build",
+            BottomCmd::Clear => "Limpiar",
+            BottomCmd::Follow => "Seguir",
+            BottomCmd::Tasks => "Tareas",
+            BottomCmd::Bom => "BOM",
+            BottomCmd::Memory => "Memoria",
+            BottomCmd::Cli => "CLI",
+            BottomCmd::Help => "Ayuda",
+        }
+    }
+}
+
+/// A 2D position within a buffer: absolute line index and character column index.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct LogPos {
+    pub line: usize,
+    pub col: usize,
+}
+
 /// Cached mapping of output lines that pass the filter, plus what is on screen now.
 #[derive(Default)]
 struct LogView {
@@ -100,8 +180,28 @@ struct LogView {
     horizontal_scroll: usize,
     follow: bool,
     filter: Option<String>,
-    selection: Option<(usize, usize)>,
+    selection: Option<(LogPos, LogPos)>,
+    cursor: LogPos,
+    visual_mode: bool,
     dragging: bool,
+    /// Frozen visible window for mouse selection (see below).
+    frozen: Option<FrozenWindow>,
+}
+
+/// Snapshot of the visible window taken on mouse press, so a streaming buffer
+/// can't slide the text under the cursor mid-drag. The viewport is anchored
+/// offset-from-end (`end = total - scroll`), so with heavy logs every new line
+/// moves the content under a fixed screen row — the selection endpoint would
+/// jump and the copied text would be wrong. While frozen, drag coordinates and
+/// the copy resolve against this immutable snapshot instead of the live buffer.
+#[derive(Default)]
+struct FrozenWindow {
+    /// Visible absolute buffer indices, top→bottom, at press time.
+    rows: Vec<usize>,
+    /// Their text: copy and render source, immune to ring-buffer trims.
+    text: Vec<String>,
+    /// `follow` at press time, restored on release.
+    follow_before: bool,
 }
 
 /// Anything drawn on top of the panes. One field instead of five booleans: only one
@@ -176,6 +276,7 @@ pub struct App {
     activity: LogView,
     focused_output: Pane,
     activity_kind: Pane,
+    pub focus: FocusPane,
 
     overlay: Overlay,
     quit: bool,
@@ -193,8 +294,8 @@ pub struct App {
     force_redraw: bool,
     /// Selected/marked service indices for batch operations.
     pub marked: std::collections::HashSet<usize>,
-    /// Last mouse click timestamp, line, and pane for double-click block expansion.
-    last_click: Option<(Instant, usize, Pane)>,
+    /// Last mouse click timestamp, position, pane, and count for word/line selection.
+    last_click: Option<(Instant, LogPos, Pane, u8)>,
     /// Area where the sidebar project list is rendered on screen.
     pub sidebar_body: Rect,
     /// Mapping of visible sidebar rows to project indices (None for section headers).
@@ -209,6 +310,8 @@ pub struct App {
     pub tenant_logs: Arc<Mutex<VecDeque<String>>>,
     /// Flag indicating tenant migrations job is currently executing.
     pub tenant_running: Arc<std::sync::atomic::AtomicBool>,
+    /// Selected chip index in the interactive bottom command bar.
+    pub command_chip_index: usize,
 }
 
 /// Output of commands launched from the command palette. It stays inside the
@@ -338,6 +441,7 @@ impl App {
             },
             focused_output: Pane::Logs,
             activity_kind: Pane::Commands,
+            focus: FocusPane::Projects,
             overlay: Overlay::None,
             quit: false,
             status_msg: None,
@@ -354,6 +458,7 @@ impl App {
             show_activity_rail: false,
             tenant_logs: Arc::new(Mutex::new(VecDeque::new())),
             tenant_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            command_chip_index: 0,
         }
     }
 
@@ -667,7 +772,16 @@ fn event_loop<B: Backend + std::io::Write>(term: &mut Terminal<B>, app: &mut App
         }
         term.draw(|f| draw(f, app))?;
         // One blocking wait with a timeout: no busy loop, still repaints on schedule.
-        if event::poll(FRAME)? {
+        if !event::poll(FRAME)? {
+            if app.quit {
+                return Ok(());
+            }
+            continue;
+        }
+        // Read the first event, then drain any others queued behind it in the same
+        // redraw cycle. Rapid keystrokes/pastes otherwise pay one full repaint each,
+        // which is what made fast input feel buffered and laggy.
+        loop {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if let Some(command_line) = handle_key(app, key) {
@@ -678,9 +792,14 @@ fn event_loop<B: Backend + std::io::Write>(term: &mut Terminal<B>, app: &mut App
                 Event::Resize(_, _) => app.force_redraw = true,
                 _ => {}
             }
-        }
-        if app.quit {
-            return Ok(());
+            if app.quit {
+                return Ok(());
+            }
+            // Keep draining only while more input is already waiting in the kernel
+            // buffer; block again (with the timeout) once the queue is empty.
+            if !event::poll(Duration::ZERO)? {
+                break;
+            }
         }
     }
 }
@@ -743,6 +862,12 @@ pub fn find_block_bounds(line_idx: usize, buffer: &std::collections::VecDeque<St
     (start, end)
 }
 
+/// Wheel modifier for horizontal scroll: Shift (the classic) or Alt (terminals
+/// that swallow Shift+wheel). Plain wheel stays vertical.
+fn is_hscroll_mod(m: &MouseEvent) -> bool {
+    m.modifiers.contains(KeyModifiers::SHIFT) || m.modifiers.contains(KeyModifiers::ALT)
+}
+
 fn handle_mouse(app: &mut App, m: MouseEvent) {
     if !app.mouse_on || app.overlay.is_open() {
         return;
@@ -756,36 +881,63 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
     let target = output_at(app, m.column, m.row);
 
     match m.kind {
+        MouseEventKind::ScrollLeft => {
+            let eff_target = target.unwrap_or(Pane::Logs);
+            let view = output_view_mut(app, eff_target);
+            view.horizontal_scroll = view.horizontal_scroll.saturating_sub(8);
+            view.cursor.col = view.cursor.col.saturating_sub(8);
+            app.focused_output = eff_target;
+            app.focus = if eff_target == Pane::Logs { FocusPane::Logs } else { FocusPane::Activity };
+        }
+        MouseEventKind::ScrollRight => {
+            let eff_target = target.unwrap_or(Pane::Logs);
+            let view = output_view_mut(app, eff_target);
+            view.horizontal_scroll = view.horizontal_scroll.saturating_add(8);
+            view.cursor.col = view.cursor.col.saturating_add(8);
+            app.focused_output = eff_target;
+            app.focus = if eff_target == Pane::Logs { FocusPane::Logs } else { FocusPane::Activity };
+        }
         MouseEventKind::ScrollUp => {
-            if inside_sidebar {
+            if is_hscroll_mod(&m) {
+                let eff_target = target.unwrap_or(Pane::Logs);
+                let view = output_view_mut(app, eff_target);
+                view.horizontal_scroll = view.horizontal_scroll.saturating_sub(8);
+                view.cursor.col = view.cursor.col.saturating_sub(8);
+                app.focused_output = eff_target;
+                app.focus = if eff_target == Pane::Logs { FocusPane::Logs } else { FocusPane::Activity };
+            } else if inside_sidebar {
                 app.side_scroll = app.side_scroll.saturating_sub(1);
+                app.focus = FocusPane::Projects;
             } else if let Some(target) = target {
                 let view = output_view_mut(app, target);
-                if m.modifiers.contains(KeyModifiers::SHIFT) {
-                    view.horizontal_scroll = view.horizontal_scroll.saturating_sub(8);
-                } else {
-                    view.follow = false;
-                    view.scroll = view.scroll.saturating_add(3);
-                }
+                view.follow = false;
+                view.scroll = view.scroll.saturating_add(3);
                 app.focused_output = target;
+                app.focus = if target == Pane::Logs { FocusPane::Logs } else { FocusPane::Activity };
             }
         }
         MouseEventKind::ScrollDown => {
-            if inside_sidebar {
+            if is_hscroll_mod(&m) {
+                let eff_target = target.unwrap_or(Pane::Logs);
+                let view = output_view_mut(app, eff_target);
+                view.horizontal_scroll = view.horizontal_scroll.saturating_add(8);
+                view.cursor.col = view.cursor.col.saturating_add(8);
+                app.focused_output = eff_target;
+                app.focus = if eff_target == Pane::Logs { FocusPane::Logs } else { FocusPane::Activity };
+            } else if inside_sidebar {
                 app.side_scroll = app.side_scroll.saturating_add(1);
+                app.focus = FocusPane::Projects;
             } else if let Some(target) = target {
                 let view = output_view_mut(app, target);
-                if m.modifiers.contains(KeyModifiers::SHIFT) {
-                    view.horizontal_scroll = view.horizontal_scroll.saturating_add(8);
-                } else {
-                    view.scroll = view.scroll.saturating_sub(3);
-                    view.follow = view.scroll == 0;
-                }
+                view.scroll = view.scroll.saturating_sub(3);
+                view.follow = view.scroll == 0;
                 app.focused_output = target;
+                app.focus = if target == Pane::Logs { FocusPane::Logs } else { FocusPane::Activity };
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if inside_sidebar {
+                app.focus = FocusPane::Projects;
                 let offset = (m.row - app.sidebar_body.y) as usize;
                 if let Some(Some(project_idx)) = app.sidebar_on_screen.get(offset).copied() {
                     if m.modifiers.contains(KeyModifiers::SHIFT) {
@@ -826,53 +978,75 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
                 return;
             }
 
+            let inside_activity = m.column >= app.activity.body.x
+                && m.column < app.activity.body.x.saturating_add(app.activity.body.width)
+                && m.row >= app.activity.body.y
+                && m.row < app.activity.body.y.saturating_add(app.activity.body.height);
+            if inside_activity {
+                app.focus = FocusPane::Activity;
+                let rel_x = m.column.saturating_sub(app.activity.body.x.saturating_add(1)) as usize;
+                let clicked_chip = (rel_x / 13).min(BottomCmd::ALL.len().saturating_sub(1));
+                app.command_chip_index = clicked_chip;
+                let chip = BottomCmd::ALL[clicked_chip];
+                app.notify(format!("comando: [{}] {}  (Enter ejecutar)", chip.key(), chip.label()));
+                return;
+            }
+
             if let Some(target) = target {
-                if let Some(line) = line_at(app, target, m.row) {
-                    let is_double_click = if let Some((last_time, last_line, last_target)) = app.last_click {
-                        last_time.elapsed() < Duration::from_millis(380)
-                            && last_line == line
+                app.focused_output = target;
+                app.focus = if target == Pane::Logs { FocusPane::Logs } else { FocusPane::Activity };
+                if let Some(pos) = log_pos_at(app, target, m.column, m.row) {
+                    let click_count = if let Some((last_time, last_pos, last_target, count)) = app.last_click {
+                        if last_time.elapsed() < Duration::from_millis(380)
+                            && last_pos.line == pos.line
                             && last_target == target
+                        {
+                            count.saturating_add(1)
+                        } else {
+                            1
+                        }
                     } else {
-                        false
+                        1
                     };
 
-                    let (b_start, b_end) = if is_double_click {
-                        // Double click: expand to full logical block (e.g. full Java stack trace)
-                        match target {
-                            Pane::Logs => {
-                                let states = app.sup.states.lock().expect("supervisor");
-                                states.get(app.selected)
-                                    .map(|s| find_block_bounds(line, &s.logs))
-                                    .unwrap_or((line, line))
-                            }
-                            Pane::Tasks => {
-                                let states = app.sup.states.lock().expect("supervisor");
-                                states.get(app.selected)
-                                    .map(|s| find_block_bounds(line, &s.task_log))
-                                    .unwrap_or((line, line))
-                            }
-                            Pane::Commands => {
-                                let session = app.command_session.lock().expect("command session");
-                                find_block_bounds(line, &session.lines)
-                            }
-                        }
+                    let (b_start, b_end) = if click_count == 2 {
+                        // Double click: select the word/token under the cursor
+                        let line_str = get_buffer_line(app, target, pos.line).unwrap_or_default();
+                        let (w_start, w_end) = find_word_bounds(&line_str, pos.col);
+                        (
+                            LogPos { line: pos.line, col: w_start },
+                            LogPos { line: pos.line, col: w_end },
+                        )
+                    } else if click_count >= 3 {
+                        // Triple click: select the entire line
+                        let line_str = get_buffer_line(app, target, pos.line).unwrap_or_default();
+                        let total = line_str.chars().count();
+                        (
+                            LogPos { line: pos.line, col: 0 },
+                            LogPos { line: pos.line, col: total },
+                        )
                     } else if m.modifiers.contains(KeyModifiers::SHIFT) {
-                        // Shift+Click: extend current selection to clicked line
+                        // Shift+Click: extend current selection to clicked position
                         let view = output_view(app, target);
                         if let Some((anchor_a, _)) = view.selection {
-                            (anchor_a, line)
+                            (anchor_a, pos)
                         } else {
-                            (line, line)
+                            (pos, pos)
                         }
                     } else {
-                        // Single click: GRANULAR selection of exactly this line
-                        (line, line)
+                        // Single click: anchor at pos
+                        (pos, pos)
                     };
 
-                    app.last_click = Some((Instant::now(), line, target));
+                    app.last_click = Some((Instant::now(), pos, target, click_count));
                     let view = output_view_mut(app, target);
+                    view.cursor = pos;
                     view.selection = Some((b_start, b_end));
                     view.dragging = true;
+                    // Freeze the visible window: with streaming logs the viewport
+                    // slides every frame and the drag endpoint would chase moving
+                    // text instead of selecting it.
+                    freeze_window(app, target);
                     app.focused_output = target;
                 }
             }
@@ -892,11 +1066,20 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
                     view.follow = view.scroll == 0;
                 }
 
-                if let Some(line) = drag_line_at(app, target, m.row) {
+                // While frozen, resolve against the press-time snapshot so the
+                // endpoint doesn't chase streaming text; otherwise use the live
+                // mapping as before.
+                let pos = if output_view(app, target).frozen.is_some() {
+                    frozen_pos_at(app, target, m.column, m.row)
+                } else {
+                    drag_pos_at(app, target, m.column, m.row)
+                };
+                if let Some(pos) = pos {
                     let view = output_view_mut(app, target);
+                    view.cursor = pos;
                     if let Some((anchor_start, _)) = view.selection {
-                        // Granular line-by-line drag selection
-                        view.selection = Some((anchor_start, line));
+                        // Substring drag selection across columns and lines
+                        view.selection = Some((anchor_start, pos));
                     }
                 }
             }
@@ -906,13 +1089,95 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
                 .into_iter()
                 .find(|target| output_view(app, *target).dragging);
             if let Some(target) = dragging_target {
-                output_view_mut(app, target).dragging = false;
-                // Releasing the button copies straight away — that is the whole point.
-                copy_selection(app, target);
+                let view = output_view_mut(app, target);
+                view.dragging = false;
+                let has_selection = if let Some((a, b)) = view.selection {
+                    a != b
+                } else {
+                    false
+                };
+                if has_selection {
+                    // Releasing the mouse button copies the selected substring immediately
+                    copy_selection(app, target);
+                }
+                // The gesture is over: release clears the (now copied) selection and
+                // unfreezes the viewport. Keeping a stale highlight under streaming
+                // logs would point at the wrong lines within seconds.
+                let view = output_view_mut(app, target);
+                view.selection = None;
+                unfreeze_window(app, target);
             }
         }
         _ => {}
     }
+}
+
+/// Retrieve a line from the relevant buffer by absolute line index.
+fn get_buffer_line(app: &App, target: Pane, line: usize) -> Option<String> {
+    match target {
+        Pane::Logs => {
+            let label = app.label_of(app.selected);
+            let is_tenant = label.eq_ignore_ascii_case("tenant") || label.eq_ignore_ascii_case("svc-tenant");
+            if is_tenant {
+                let logs = app.tenant_logs.lock().ok()?;
+                logs.get(line).cloned()
+            } else {
+                let states = app.sup.states.lock().ok()?;
+                states.get(app.selected).and_then(|s| s.logs.get(line).cloned())
+            }
+        }
+        Pane::Tasks => {
+            let states = app.sup.states.lock().ok()?;
+            states.get(app.selected).and_then(|s| s.task_log.get(line).cloned())
+        }
+        Pane::Commands => {
+            let session = app.command_session.lock().ok()?;
+            session.lines.get(line).cloned()
+        }
+    }
+}
+
+/// Find word boundaries around `col` on a log line for double-click token selection.
+pub fn find_word_bounds(text: &str, col: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let col = col.min(chars.len().saturating_sub(1));
+
+    if chars[col].is_whitespace() {
+        let mut start = col;
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let mut end = col;
+        while end < chars.len() && chars[end].is_whitespace() {
+            end += 1;
+        }
+        return (start, end);
+    }
+
+    let is_delim = |c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '`';
+
+    let mut start = col;
+    while start > 0 && !is_delim(chars[start - 1]) {
+        start -= 1;
+    }
+
+    let mut end = col;
+    while end < chars.len() && !is_delim(chars[end]) {
+        end += 1;
+    }
+
+    if end > start + 1 && chars[start] == '[' && chars[end - 1] == ']' {
+        start += 1;
+        end -= 1;
+    } else if end > start + 1 && chars[start] == '(' && chars[end - 1] == ')' {
+        start += 1;
+        end -= 1;
+    }
+
+    (start, end)
 }
 
 /// Screen row → absolute output line, using what the last frame actually drew.
@@ -920,6 +1185,22 @@ fn line_at(app: &App, target: Pane, row: u16) -> Option<usize> {
     let view = output_view(app, target);
     let offset = row.checked_sub(view.body.y)? as usize;
     view.on_screen.get(offset).copied()
+}
+
+/// Screen coordinates (column, row) → 2D buffer position (line, col).
+fn log_pos_at(app: &App, target: Pane, column: u16, row: u16) -> Option<LogPos> {
+    let line = line_at(app, target, row)?;
+    let view = output_view(app, target);
+    let gutter_offset = view.body.x.saturating_add(2);
+    let col_in_body = column.saturating_sub(gutter_offset) as usize;
+    let col = view.horizontal_scroll.saturating_add(col_in_body);
+    let line_len = get_buffer_line(app, target, line)
+        .map(|s| s.chars().count())
+        .unwrap_or(usize::MAX);
+    Some(LogPos {
+        line,
+        col: col.min(line_len),
+    })
 }
 
 /// Clamped screen row → absolute output line for continuous drag selection.
@@ -936,6 +1217,151 @@ fn drag_line_at(app: &App, target: Pane, row: u16) -> Option<usize> {
         return view.on_screen.last().copied();
     }
     view.on_screen.get(offset).copied()
+}
+
+/// Clamped screen coordinates → 2D buffer position for continuous drag selection.
+fn drag_pos_at(app: &App, target: Pane, column: u16, row: u16) -> Option<LogPos> {
+    let line = drag_line_at(app, target, row)?;
+    let view = output_view(app, target);
+    let gutter_offset = view.body.x.saturating_add(2);
+    let col_in_body = column.saturating_sub(gutter_offset) as usize;
+    let col = view.horizontal_scroll.saturating_add(col_in_body);
+    let line_len = get_buffer_line(app, target, line)
+        .map(|s| s.chars().count())
+        .unwrap_or(usize::MAX);
+    Some(LogPos {
+        line,
+        col: col.min(line_len),
+    })
+}
+
+/// Snapshot the visible window on mouse press: rendering, drag coordinates and
+/// the copy all resolve against it until release, so streaming logs can't move
+/// the text mid-gesture. Also pauses follow (remembering it for release).
+fn freeze_window(app: &mut App, target: Pane) {
+    let rows = output_view(app, target).on_screen.clone();
+    let follow_before = output_view(app, target).follow;
+    let mut text = Vec::with_capacity(rows.len());
+    for &abs in &rows {
+        text.push(get_buffer_line(app, target, abs).unwrap_or_default());
+    }
+    let view = output_view_mut(app, target);
+    view.follow = false;
+    view.frozen = Some(FrozenWindow {
+        rows,
+        text,
+        follow_before,
+    });
+}
+
+/// Screen coordinates → position inside the frozen snapshot (stable across
+/// buffer appends and ring-buffer trims). Mirrors the `drag_pos_at` clamping.
+fn frozen_pos_at(app: &App, target: Pane, column: u16, row: u16) -> Option<LogPos> {
+    let view = output_view(app, target);
+    let frozen = view.frozen.as_ref()?;
+    if frozen.rows.is_empty() {
+        return None;
+    }
+    let idx = if row < view.body.y {
+        0
+    } else {
+        ((row - view.body.y) as usize).min(frozen.rows.len().saturating_sub(1))
+    };
+    let gutter_offset = view.body.x.saturating_add(2);
+    let col_in_body = column.saturating_sub(gutter_offset) as usize;
+    let col = view.horizontal_scroll.saturating_add(col_in_body);
+    // No length info (line missing at press time) means no clamping — same as
+    // the live path, which only clamps when the line exists.
+    let line_len = match frozen.text.get(idx).map(|s| s.chars().count()) {
+        Some(0) | None => usize::MAX,
+        Some(n) => n,
+    };
+    Some(LogPos {
+        line: frozen.rows[idx],
+        col: col.min(line_len),
+    })
+}
+
+/// Copy text for `view.selection` from the frozen snapshot. Pure (no clipboard,
+/// no locks): the snapshot is immutable, so arrivals and trims can't corrupt it.
+/// Returns `None` when there is no frozen selection to resolve.
+fn frozen_copy_text(view: &LogView) -> Option<String> {
+    let frozen = view.frozen.as_ref()?;
+    let (a, b) = view.selection?;
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    if start == end {
+        return None;
+    }
+    let s_idx = frozen.rows.iter().position(|&l| l == start.line)?;
+    let e_idx = frozen.rows.iter().position(|&l| l == end.line)?;
+    let (lo, hi) = if s_idx <= e_idx {
+        (s_idx, e_idx)
+    } else {
+        (e_idx, s_idx)
+    };
+    let mut parts = Vec::with_capacity(hi - lo + 1);
+    for idx in lo..=hi {
+        let total = frozen.text.get(idx).map(|s| s.chars().count()).unwrap_or(0);
+        let s_col = if idx == s_idx { start.col.min(total) } else { 0 };
+        let e_col = if idx == e_idx { end.col.min(total) } else { total };
+        if s_col <= e_col {
+            let part: String = frozen.text[idx].chars().skip(s_col).take(e_col - s_col).collect();
+            parts.push(part);
+        }
+    }
+    if parts.iter().all(|p| p.is_empty()) {
+        return None;
+    }
+    Some(parts.join("\r\n"))
+}
+
+/// End a frozen gesture: drop the snapshot and restore the follow state from
+/// press time (back to live when it was following).
+fn unfreeze_window(app: &mut App, target: Pane) {
+    let view = output_view_mut(app, target);
+    let Some(frozen) = view.frozen.take() else {
+        return;
+    };
+    if frozen.follow_before {
+        view.follow = true;
+        view.scroll = 0;
+    }
+}
+
+/// Split a raw log line into (prefix, selected_substring, suffix) taking into
+/// account horizontal scroll and column selection boundaries.
+fn split_line_by_selection(
+    raw_text: &str,
+    h_scroll: usize,
+    sel: Option<(usize, usize)>,
+) -> (String, String, String) {
+    let chars: Vec<char> = raw_text.chars().collect();
+    let total = chars.len();
+    if h_scroll >= total {
+        return (String::new(), String::new(), String::new());
+    }
+    let visible_start = h_scroll;
+    let Some((s_start, s_end)) = sel else {
+        let unselected: String = chars[visible_start..].iter().collect();
+        return (unselected, String::new(), String::new());
+    };
+    let s_start = s_start.min(total);
+    let s_end = s_end.min(total);
+    if s_start >= s_end || s_end <= visible_start {
+        let unselected: String = chars[visible_start..].iter().collect();
+        return (unselected, String::new(), String::new());
+    }
+
+    let pre_end = s_start.max(visible_start);
+    let prefix: String = chars[visible_start..pre_end].iter().collect();
+
+    let sel_start = pre_end;
+    let sel_end = s_end.max(visible_start);
+    let selected: String = chars[sel_start..sel_end].iter().collect();
+
+    let suffix: String = chars[sel_end..].iter().collect();
+
+    (prefix, selected, suffix)
 }
 
 fn output_at(app: &App, column: u16, row: u16) -> Option<Pane> {
@@ -970,36 +1396,227 @@ fn output_view_mut(app: &mut App, target: Pane) -> &mut LogView {
     }
 }
 
+/// Shared clipboard tail: identical messages for the live and frozen paths.
+fn finish_copy(app: &mut App, text: &str, single_line: bool) {
+    if text.is_empty() {
+        return;
+    }
+    match clipboard::copy(text) {
+        Ok(_) => {
+            if single_line {
+                let preview = clip(text, 35);
+                app.notify(format!("copiado substring: \"{}\"", preview));
+            } else {
+                app.notify(format!("copiadas {} línea(s) seleccionadas", text.lines().count()));
+            }
+        }
+        Err(e) => app.notify(format!("no pude copiar: {}", e)),
+    }
+}
+
 fn copy_selection(app: &mut App, target: Pane) {
+    // Frozen mouse gesture: the press-time snapshot is the only correct source —
+    // the live buffer has moved on since.
+    let frozen_text = {
+        let view = output_view(app, target);
+        match (view.frozen.is_some(), view.selection) {
+            (true, Some((a, b))) => {
+                let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                frozen_copy_text(view).map(|t| (t, start.line == end.line))
+            }
+            _ => None,
+        }
+    };
+    if let Some((text, single_line)) = frozen_text {
+        finish_copy(app, &text, single_line);
+        return;
+    }
+
     let view = output_view(app, target);
     let Some((a, b)) = view.selection else { return };
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    // Copy what is on screen, filter included: if you filtered to the errors and
-    // selected them, you want the errors, not everything in between.
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    if start == end {
+        return;
+    }
+
     let indices: Vec<usize> = view
         .filtered
         .iter()
         .copied()
-        .filter(|i| *i >= lo && *i <= hi)
+        .filter(|i| *i >= start.line && *i <= end.line)
         .collect();
     if indices.is_empty() {
         return;
     }
-    let text = match target {
-        Pane::Logs => app.sup.logs_at(app.selected, &indices),
-        Pane::Tasks => app.sup.task_logs_at(app.selected, &indices),
-        Pane::Commands => {
-            let output = app.command_session.lock().expect("command session");
-            indices
-                .iter()
-                .filter_map(|line_index| output.lines.get(*line_index).cloned())
-                .collect::<Vec<_>>()
-                .join("\r\n")
+
+    let mut parts = Vec::new();
+    for &abs_line in &indices {
+        let Some(line_str) = get_buffer_line(app, target, abs_line) else {
+            continue;
+        };
+        let chars: Vec<char> = line_str.chars().collect();
+        let total = chars.len();
+
+        let s_col = if abs_line == start.line {
+            start.col.min(total)
+        } else {
+            0
+        };
+        let e_col = if abs_line == end.line {
+            end.col.min(total)
+        } else {
+            total
+        };
+
+        if s_col <= e_col {
+            let part: String = chars[s_col..e_col].iter().collect();
+            parts.push(part);
         }
-    };
-    match clipboard::copy(&text) {
-        Ok(n) => app.notify(format!("copiadas {} línea(s) seleccionadas", n)),
-        Err(e) => app.notify(format!("no pude copiar: {}", e)),
+    }
+
+    if parts.is_empty() {
+        return;
+    }
+
+    let text = parts.join("\r\n");
+    finish_copy(app, &text, start.line == end.line);
+}
+
+fn execute_chip(app: &mut App, cmd: BottomCmd) {
+    match cmd {
+        BottomCmd::Restart => {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                app.notify("no hay servicios seleccionados");
+            } else if targets.len() == 1 {
+                spawn_action_idx(app, targets[0], "reiniciando", |sup, i| sup.restart(i));
+            } else {
+                app.notify(format!("reiniciando {} servicios seleccionados en orden…", targets.len()));
+                let sup = app.sup.clone();
+                std::thread::spawn(move || {
+                    for i in targets.iter().rev() {
+                        sup.stop(*i);
+                    }
+                    sup.start_sequence(&targets);
+                });
+            }
+        }
+        BottomCmd::Start => {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                app.notify("no hay servicios seleccionados");
+            } else if targets.len() == 1 {
+                spawn_action_idx(app, targets[0], "arrancando", |sup, i| sup.start(i));
+            } else {
+                app.notify(format!("arrancando {} servicios seleccionados…", targets.len()));
+                let sup = app.sup.clone();
+                std::thread::spawn(move || sup.start_sequence(&targets));
+            }
+        }
+        BottomCmd::Stop => {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                app.notify("no hay servicios seleccionados");
+            } else if targets.len() == 1 {
+                spawn_action_idx(app, targets[0], "deteniendo", |sup, i| sup.stop(i));
+            } else {
+                app.notify(format!("deteniendo {} servicios seleccionados…", targets.len()));
+                let sup = app.sup.clone();
+                std::thread::spawn(move || {
+                    for i in targets {
+                        sup.stop(i);
+                    }
+                });
+            }
+        }
+        BottomCmd::Build => {
+            let targets = app.target_service_indices();
+            if targets.is_empty() {
+                if !app.is_service(app.selected) && is_bom_project(app, app.selected) {
+                    app.notify("compilando BOM…");
+                    spawn_job(app, "BOM install", |sup| {
+                        sup.compile_bom(false);
+                    });
+                } else {
+                    app.notify("no hay servicios seleccionados");
+                }
+            } else {
+                app.notify(format!("iniciando build de {} servicios…", targets.len()));
+                spawn_job(app, "build de servicios", move |sup| {
+                    for i in targets {
+                        sup.build(i);
+                    }
+                });
+            }
+        }
+        BottomCmd::Clear => {
+            let targets = app.target_service_indices();
+            if !targets.is_empty() {
+                for i in &targets {
+                    app.sup.clear_logs(*i);
+                }
+                app.notify("logs limpiados");
+            } else {
+                let focused = app.focused_output;
+                match focused {
+                    Pane::Logs => app.sup.clear_logs(app.selected),
+                    Pane::Tasks => app.sup.clear_task_log(app.selected),
+                    Pane::Commands => clear_command_output(app),
+                }
+                reset_output_view(app, focused);
+                app.notify("log limpiado");
+            }
+        }
+        BottomCmd::Follow => {
+            let focused_output = app.focused_output;
+            let view = output_view_mut(app, focused_output);
+            view.follow = !view.follow;
+            if view.follow {
+                view.scroll = 0;
+            }
+            let f = view.follow;
+            app.notify(if f {
+                "siguiendo el final"
+            } else {
+                "scroll libre"
+            });
+        }
+        BottomCmd::Tasks => {
+            if !app.is_service(app.selected) {
+                app.notify("esto es un repositorio, no un servicio");
+            } else {
+                let items = app.sup.tasks_for(app.selected);
+                if items.is_empty() {
+                    app.notify("este proyecto no tiene tareas configuradas");
+                } else {
+                    app.overlay = Overlay::Tasks(TaskPalette {
+                        items,
+                        cursor: 0,
+                        query: String::new(),
+                    });
+                }
+            }
+        }
+        BottomCmd::Bom => {
+            app.notify("compilando BOM…");
+            spawn_job(app, "BOM install", |sup| {
+                sup.compile_bom(false);
+            });
+        }
+        BottomCmd::Memory => {
+            open_memory_editor(app);
+        }
+        BottomCmd::Cli => {
+            app.typing_command = true;
+            app.command_input.clear();
+            app.command_cursor = 0;
+            app.command_history_index = None;
+            app.command_selected = 0;
+            app.refresh_command_suggestions();
+        }
+        BottomCmd::Help => {
+            app.overlay = Overlay::Help;
+        }
     }
 }
 
@@ -1062,14 +1679,37 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
                 if view.selection.take().is_some() {
                     cleared_selection = true;
                 }
+                // A frozen mid-drag picture must never outlive the gesture.
+                if view.frozen.take().is_some() {
+                    cleared_selection = true;
+                }
             }
             if cleared_selection {
                 app.notify("selección de log limpiada");
+            } else if app.focused_output != Pane::Logs {
+                app.focused_output = Pane::Logs;
+                app.notify("retornando a logs de servicio");
+            } else if app.focus == FocusPane::Activity {
+                app.focus = FocusPane::Logs;
+                app.notify("foco: logs");
+            } else if app.focus != FocusPane::Projects {
+                app.focus = FocusPane::Projects;
+                app.notify("foco: lista de proyectos");
             } else if !app.marked.is_empty() {
                 app.clear_marks();
                 app.notify("selección múltiple limpiada");
             } else {
                 app.overlay = Overlay::Confirm(Confirm::Quit);
+            }
+        }
+        KeyCode::Enter => {
+            if app.focus == FocusPane::Projects {
+                app.focus = FocusPane::Logs;
+                let label = app.label_of(app.selected);
+                app.notify(format!("logs de {} enfocados (usa ↑↓←→ para scroll, Esc volver)", label));
+            } else if app.focus == FocusPane::Activity {
+                let cmd = BottomCmd::ALL[app.command_chip_index.min(BottomCmd::ALL.len() - 1)];
+                execute_chip(app, cmd);
             }
         }
         KeyCode::Char('q') => app.overlay = Overlay::Confirm(Confirm::Quit),
@@ -1104,35 +1744,104 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
         KeyCode::Char('?') | KeyCode::F(1) => app.overlay = Overlay::Help,
 
         KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
-            let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('K'));
-            if is_shift {
-                if app.is_service(app.selected) {
-                    app.marked.insert(app.selected);
+            match app.focus {
+                FocusPane::Projects => {
+                    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('K'));
+                    if is_shift {
+                        if app.is_service(app.selected) {
+                            app.marked.insert(app.selected);
+                        }
+                        move_selection(app, -1);
+                        if app.is_service(app.selected) {
+                            app.marked.insert(app.selected);
+                        }
+                        app.notify(format!("{} servicios marcados", app.marked.len()));
+                    } else {
+                        move_selection(app, -1);
+                        app.selection_anchor = app.selected;
+                    }
                 }
-                move_selection(app, -1);
-                if app.is_service(app.selected) {
-                    app.marked.insert(app.selected);
+                FocusPane::Logs => {
+                    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('K'));
+                    let focused_output = app.focused_output;
+                    let notify_line = {
+                        let view = output_view_mut(app, focused_output);
+                        if is_shift || view.visual_mode {
+                            let anchor = match view.selection {
+                                Some((a, _)) => a,
+                                None => view.cursor,
+                            };
+                            view.cursor.line = view.cursor.line.saturating_sub(1);
+                            view.selection = Some((anchor, view.cursor));
+                            Some(view.cursor.line)
+                        } else {
+                            view.follow = false;
+                            view.scroll = view.scroll.saturating_add(1);
+                            view.cursor.line = view.cursor.line.saturating_sub(1);
+                            None
+                        }
+                    };
+                    if let Some(line) = notify_line {
+                        app.notify(format!("selección: línea {}", line));
+                    }
                 }
-                app.notify(format!("{} servicios marcados", app.marked.len()));
-            } else {
-                move_selection(app, -1);
-                app.selection_anchor = app.selected;
+                FocusPane::Activity => {
+                    app.focus = FocusPane::Logs;
+                    app.notify("foco: logs");
+                }
             }
         }
         KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
-            let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('J'));
-            if is_shift {
-                if app.is_service(app.selected) {
-                    app.marked.insert(app.selected);
+            match app.focus {
+                FocusPane::Projects => {
+                    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('J'));
+                    if is_shift {
+                        if app.is_service(app.selected) {
+                            app.marked.insert(app.selected);
+                        }
+                        move_selection(app, 1);
+                        if app.is_service(app.selected) {
+                            app.marked.insert(app.selected);
+                        }
+                        app.notify(format!("{} servicios marcados", app.marked.len()));
+                    } else {
+                        move_selection(app, 1);
+                        app.selection_anchor = app.selected;
+                    }
                 }
-                move_selection(app, 1);
-                if app.is_service(app.selected) {
-                    app.marked.insert(app.selected);
+                FocusPane::Logs => {
+                    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('J'));
+                    let focused_output = app.focused_output;
+                    let notify_line = {
+                        let view = output_view_mut(app, focused_output);
+                        if is_shift || view.visual_mode {
+                            let anchor = match view.selection {
+                                Some((a, _)) => a,
+                                None => view.cursor,
+                            };
+                            view.cursor.line = view.cursor.line.saturating_add(1);
+                            view.selection = Some((anchor, view.cursor));
+                            Some(view.cursor.line)
+                        } else {
+                            view.scroll = view.scroll.saturating_sub(1);
+                            if view.scroll == 0 {
+                                view.follow = true;
+                            }
+                            view.cursor.line = view.cursor.line.saturating_add(1);
+                            None
+                        }
+                    };
+                    if let Some(line) = notify_line {
+                        app.notify(format!("selección: línea {}", line));
+                    }
                 }
-                app.notify(format!("{} servicios marcados", app.marked.len()));
-            } else {
-                move_selection(app, 1);
-                app.selection_anchor = app.selected;
+                FocusPane::Activity => {
+                    let view = &mut app.activity;
+                    view.scroll = view.scroll.saturating_sub(1);
+                    if view.scroll == 0 {
+                        view.follow = true;
+                    }
+                }
             }
         }
 
@@ -1257,7 +1966,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
             app.notify("todo limpiado");
         }
         KeyCode::Char('y') => {
-            if !app.marked.is_empty() {
+            let focused = app.focused_output;
+            if output_view(app, focused).selection.is_some() {
+                copy_selection(app, focused);
+            } else if !app.marked.is_empty() {
                 let targets = app.target_service_indices();
                 let mut combined = String::new();
                 for i in &targets {
@@ -1274,7 +1986,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
                 copy_text(app, &combined);
                 app.notify(format!("logs de {} servicios copiados al portapapeles", targets.len()));
             } else {
-                let text = match app.focused_output {
+                let text = match focused {
                     Pane::Logs => app.sup.logs_text(app.selected),
                     Pane::Tasks => app.sup.task_log_text(app.selected),
                     Pane::Commands => command_output_text(app),
@@ -1302,13 +2014,65 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
         }
         KeyCode::Char('T') => run_tenant_job(app),
         KeyCode::Char('m') => open_memory_editor(app),
-        KeyCode::Tab | KeyCode::Char('F') | KeyCode::Char('Z') => {
+        KeyCode::Char('F') | KeyCode::Char('Z') => {
             app.logs_maximized = !app.logs_maximized;
+            if app.logs_maximized {
+                app.focus = FocusPane::Logs;
+            }
             app.notify(if app.logs_maximized {
                 "modo logs maximizado (100% pantalla)"
             } else {
                 "vista estándar restaurada"
             });
+        }
+        KeyCode::Tab => {
+            if app.logs_maximized {
+                app.logs_maximized = false;
+                app.notify("vista estándar restaurada");
+            } else {
+                app.focus = match app.focus {
+                    FocusPane::Projects => FocusPane::Logs,
+                    FocusPane::Logs => {
+                        let has_activity = app.activity.body.width >= 20 || app.activity.body.height > 0;
+                        if has_activity {
+                            FocusPane::Activity
+                        } else {
+                            FocusPane::Projects
+                        }
+                    }
+                    FocusPane::Activity => FocusPane::Projects,
+                };
+                match app.focus {
+                    FocusPane::Projects => app.notify("foco: proyectos [↑↓ navegar]"),
+                    FocusPane::Logs => app.notify("foco: logs [↑↓←→ navegar logs]"),
+                    FocusPane::Activity => {
+                        let chip = BottomCmd::ALL[app.command_chip_index.min(BottomCmd::ALL.len().saturating_sub(1))];
+                        app.notify(format!("foco: comandos [←→ seleccionar · [{}] {}]", chip.key(), chip.label()));
+                    }
+                }
+            }
+        }
+        KeyCode::BackTab => {
+            app.focus = match app.focus {
+                FocusPane::Projects => {
+                    let has_activity = app.activity.body.width >= 20 || app.activity.body.height > 0;
+                    if has_activity {
+                        FocusPane::Activity
+                    } else {
+                        FocusPane::Logs
+                    }
+                }
+                FocusPane::Logs => FocusPane::Projects,
+                FocusPane::Activity => FocusPane::Logs,
+            };
+            match app.focus {
+                FocusPane::Projects => app.notify("foco: proyectos [↑↓ navegar]"),
+                FocusPane::Logs => app.notify("foco: logs [↑↓←→ navegar logs]"),
+                FocusPane::Activity => {
+                    let chip = BottomCmd::ALL[app.command_chip_index.min(BottomCmd::ALL.len().saturating_sub(1))];
+                    app.notify(format!("foco: comandos [←→ seleccionar · [{}] {}]", chip.key(), chip.label()));
+                }
+            }
         }
 
         // build / BOM / targets
@@ -1358,14 +2122,109 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
         KeyCode::Char('X') => app.overlay = Overlay::Confirm(Confirm::NukeTargets),
 
         KeyCode::Left => {
-            let focused_output = app.focused_output;
-            let view = output_view_mut(app, focused_output);
-            view.horizontal_scroll = view.horizontal_scroll.saturating_sub(12);
+            match app.focus {
+                FocusPane::Projects => {
+                    // Already in leftmost pane
+                }
+                FocusPane::Logs => {
+                    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                    let focused_output = app.focused_output;
+                    let mut action = 0; // 0: none, 1: notify col, 2: to projects
+                    let mut col_val = 0;
+                    {
+                        let view = output_view_mut(app, focused_output);
+                        if is_shift || view.visual_mode {
+                            let anchor = match view.selection {
+                                Some((a, _)) => a,
+                                None => view.cursor,
+                            };
+                            view.cursor.col = view.cursor.col.saturating_sub(1);
+                            view.selection = Some((anchor, view.cursor));
+                            action = 1;
+                            col_val = view.cursor.col;
+                        } else if view.horizontal_scroll > 0 {
+                            view.horizontal_scroll = view.horizontal_scroll.saturating_sub(12);
+                            view.cursor.col = view.cursor.col.saturating_sub(12);
+                        } else {
+                            action = 2;
+                        }
+                    }
+                    if action == 1 {
+                        app.notify(format!("selección: col {}", col_val));
+                    } else if action == 2 {
+                        app.focus = FocusPane::Projects;
+                        app.notify("foco: lista de proyectos");
+                    }
+                }
+                FocusPane::Activity => {
+                    let len = BottomCmd::ALL.len();
+                    if app.command_chip_index == 0 {
+                        app.command_chip_index = len.saturating_sub(1);
+                    } else {
+                        app.command_chip_index = app.command_chip_index.saturating_sub(1);
+                    }
+                    let chip = BottomCmd::ALL[app.command_chip_index];
+                    app.notify(format!("comando: [{}] {}  (Enter ejecutar)", chip.key(), chip.label()));
+                }
+            }
         }
         KeyCode::Right => {
-            let focused_output = app.focused_output;
-            let view = output_view_mut(app, focused_output);
-            view.horizontal_scroll = view.horizontal_scroll.saturating_add(12);
+            match app.focus {
+                FocusPane::Projects => {
+                    app.focus = FocusPane::Logs;
+                    let label = app.label_of(app.selected);
+                    app.notify(format!("logs de {} enfocados (usa ↑↓←→ para scroll, Esc volver)", label));
+                }
+                FocusPane::Logs => {
+                    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                    let focused_output = app.focused_output;
+                    let notify_col = {
+                        let view = output_view_mut(app, focused_output);
+                        if is_shift || view.visual_mode {
+                            let anchor = match view.selection {
+                                Some((a, _)) => a,
+                                None => view.cursor,
+                            };
+                            view.cursor.col = view.cursor.col.saturating_add(1);
+                            view.selection = Some((anchor, view.cursor));
+                            Some(view.cursor.col)
+                        } else {
+                            view.horizontal_scroll = view.horizontal_scroll.saturating_add(12);
+                            view.cursor.col = view.cursor.col.saturating_add(12);
+                            None
+                        }
+                    };
+                    if let Some(col) = notify_col {
+                        app.notify(format!("selección: col {}", col));
+                    }
+                }
+                FocusPane::Activity => {
+                    let len = BottomCmd::ALL.len();
+                    app.command_chip_index = (app.command_chip_index + 1) % len;
+                    let chip = BottomCmd::ALL[app.command_chip_index];
+                    app.notify(format!("comando: [{}] {}  (Enter ejecutar)", chip.key(), chip.label()));
+                }
+            }
+        }
+        KeyCode::Char('v') => {
+            if app.focus == FocusPane::Logs || app.focus == FocusPane::Activity {
+                let focused_output = app.focused_output;
+                let is_now_visual = {
+                    let view = output_view_mut(app, focused_output);
+                    view.visual_mode = !view.visual_mode;
+                    if view.visual_mode {
+                        view.selection = Some((view.cursor, view.cursor));
+                    } else {
+                        view.selection = None;
+                    }
+                    view.visual_mode
+                };
+                if is_now_visual {
+                    app.notify("modo selección [flechas extender, 'y' copiar, Esc cancelar]");
+                } else {
+                    app.notify("modo selección cancelado");
+                }
+            }
         }
 
         KeyCode::Char('f') => {
@@ -1397,32 +2256,68 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<String> {
         }
         KeyCode::Char('x') if command_is_running(app) => stop_command(app),
         KeyCode::PageUp => {
-            let focused_output = app.focused_output;
-            let view = output_view_mut(app, focused_output);
-            view.follow = false;
-            view.scroll = view.scroll.saturating_add(20);
+            match app.focus {
+                FocusPane::Projects => {
+                    move_selection(app, -10);
+                    app.selection_anchor = app.selected;
+                }
+                FocusPane::Logs | FocusPane::Activity => {
+                    let focused_output = app.focused_output;
+                    let view = output_view_mut(app, focused_output);
+                    view.follow = false;
+                    view.scroll = view.scroll.saturating_add(20);
+                }
+            }
         }
         KeyCode::PageDown => {
-            let focused_output = app.focused_output;
-            let view = output_view_mut(app, focused_output);
-            view.scroll = view.scroll.saturating_sub(20);
-            if view.scroll == 0 {
-                view.follow = true;
+            match app.focus {
+                FocusPane::Projects => {
+                    move_selection(app, 10);
+                    app.selection_anchor = app.selected;
+                }
+                FocusPane::Logs | FocusPane::Activity => {
+                    let focused_output = app.focused_output;
+                    let view = output_view_mut(app, focused_output);
+                    view.scroll = view.scroll.saturating_sub(20);
+                    if view.scroll == 0 {
+                        view.follow = true;
+                    }
+                }
             }
         }
         KeyCode::Home => {
-            let focused_output = app.focused_output;
-            let view = output_view_mut(app, focused_output);
-            view.horizontal_scroll = 0;
-            view.follow = false;
-            view.scroll = usize::MAX / 2;
+            match app.focus {
+                FocusPane::Projects => {
+                    if let Some(first) = app.order.first().copied() {
+                        app.selected = first;
+                        app.selection_anchor = first;
+                    }
+                }
+                FocusPane::Logs | FocusPane::Activity => {
+                    let focused_output = app.focused_output;
+                    let view = output_view_mut(app, focused_output);
+                    view.horizontal_scroll = 0;
+                    view.follow = false;
+                    view.scroll = usize::MAX / 2;
+                }
+            }
         }
         KeyCode::End => {
-            let focused_output = app.focused_output;
-            let view = output_view_mut(app, focused_output);
-            view.horizontal_scroll = 0;
-            view.scroll = 0;
-            view.follow = true;
+            match app.focus {
+                FocusPane::Projects => {
+                    if let Some(last) = app.order.last().copied() {
+                        app.selected = last;
+                        app.selection_anchor = last;
+                    }
+                }
+                FocusPane::Logs | FocusPane::Activity => {
+                    let focused_output = app.focused_output;
+                    let view = output_view_mut(app, focused_output);
+                    view.horizontal_scroll = 0;
+                    view.scroll = 0;
+                    view.follow = true;
+                }
+            }
         }
         _ => {}
     }
@@ -2333,12 +3228,15 @@ fn reset_output_view(app: &mut App, target: Pane) {
     view.follow = true;
     view.selection = None;
     view.dragging = false;
+    view.frozen = None;
 }
 
 fn toggle_mouse(app: &mut App) {
     app.mouse_on = !app.mouse_on;
     app.logs.selection = None;
     app.activity.selection = None;
+    app.logs.frozen = None;
+    app.activity.frozen = None;
     // Actually hand the mouse back to the terminal, not just ignore the events:
     // otherwise native selection and native scrollback stay broken.
     let mut out = std::io::stdout();
@@ -2403,8 +3301,8 @@ fn open_in_os(target: &str) {
 fn draw(f: &mut Frame, app: &mut App) {
     let rows = Layout::vertical([
         Constraint::Length(3), // product header
-        Constraint::Min(3),    // body
-        Constraint::Length(2), // command bar
+        Constraint::Min(4),    // body
+        Constraint::Length(3), // command bar
     ])
     .split(f.area());
 
@@ -2432,7 +3330,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// Main layout: navigation, selected project and contextual activity.
+/// Main layout: navigation sidebar and live output.
 fn draw_workspace(f: &mut Frame, app: &mut App, area: Rect) {
     if app.logs_maximized {
         // Maximized mode gives 100% of the screen area to LIVE OUTPUT
@@ -2441,32 +3339,14 @@ fn draw_workspace(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let sidebar = sidebar_width(area.width);
-    let has_rail = area.width >= 104;
-    let columns = if has_rail {
-        Layout::horizontal([
-            Constraint::Length(sidebar),
-            Constraint::Min(40),
-            Constraint::Length(30),
-        ])
-        .split(area)
-    } else {
-        Layout::horizontal([
-            Constraint::Length(sidebar),
-            Constraint::Min(30),
-        ])
-        .split(area)
-    };
+    let columns = Layout::horizontal([
+        Constraint::Length(sidebar),
+        Constraint::Min(30),
+    ])
+    .split(area);
 
     draw_project_sidebar(f, app, columns[0]);
-
-    let center = Layout::vertical([Constraint::Length(4), Constraint::Min(4)]).split(columns[1]);
-    draw_selected_project(f, app, center[0]);
-
-    if has_rail && columns.len() > 2 {
-        draw_command_activity(f, app, columns[2]);
-    }
-
-    draw_live_logs(f, app, center[1]);
+    draw_live_logs(f, app, columns[1]);
 }
 
 /// Wide enough for a project card, never so wide that the log gets squeezed.
@@ -2598,15 +3478,26 @@ fn draw_project_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         "PROJECTS".to_string()
     };
+    let is_focused = app.focus == FocusPane::Projects;
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(BORDER))
+        .border_style(if is_focused {
+            Style::default().fg(OK).bold()
+        } else {
+            Style::default().fg(BORDER)
+        })
         .style(Style::default().bg(PANEL))
-        .title(Span::styled(
-            format!(" {} ", title),
-            Style::default().fg(ACCENT).bold(),
-        ));
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ", title),
+                if is_focused {
+                    Style::default().fg(Color::Black).bg(OK).bold()
+                } else {
+                    Style::default().fg(ACCENT).bold()
+                },
+            ),
+        ]));
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 12 || inner.height == 0 {
@@ -2747,6 +3638,7 @@ fn draw_project_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Paragraph::new(visible), inner);
 }
 
+#[allow(dead_code)]
 fn draw_selected_project(f: &mut Frame, app: &App, area: Rect) {
     let block = panel("SELECTED PROJECT");
     let inner = block.inner(area);
@@ -2919,6 +3811,79 @@ fn draw_selected_project(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_live_logs(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.focused_output == Pane::Commands {
+        let session = app.command_session.clone();
+        let output = session.lock().expect("command session");
+        let (status, color) = if output.running {
+            ("running", BUSY)
+        } else if output.exit_code == Some(0) {
+            ("success", OK)
+        } else if output.exit_code.is_some() {
+            ("failed", BAD)
+        } else {
+            ("ready", MUTED)
+        };
+        let is_focused = app.focus == FocusPane::Logs;
+        let command = output.current.as_deref().unwrap_or("tg");
+        let title = Line::from(vec![
+            Span::styled(
+                " CLI OUTPUT ",
+                if is_focused {
+                    Style::default().fg(Color::Black).bg(OK).bold()
+                } else {
+                    Style::default().fg(TEXT).bold()
+                },
+            ),
+            Span::styled(format!(" {} ", clip(command, 30)), Style::default().fg(ACCENT).bold()),
+            Span::styled(format!("· {} ", status), Style::default().fg(color).bold()),
+            Span::styled(" [Esc] volver a logs", Style::default().fg(MUTED)),
+        ]);
+        render_buffer(
+            f,
+            app,
+            Pane::Commands,
+            area,
+            &output.lines,
+            output.dropped,
+            40_000,
+            title,
+        );
+        return;
+    }
+
+    if app.focused_output == Pane::Tasks && app.is_service(app.selected) {
+        let states_handle = Arc::clone(&app.sup.states);
+        let states = states_handle.lock().expect("supervisor");
+        if let Some(state) = states.get(app.selected) {
+            if !state.task_log.is_empty() {
+                let is_focused = app.focus == FocusPane::Logs;
+                let title = Line::from(vec![
+                    Span::styled(
+                        " TASK OUTPUT ",
+                        if is_focused {
+                            Style::default().fg(Color::Black).bg(OK).bold()
+                        } else {
+                            Style::default().fg(TEXT).bold()
+                        },
+                    ),
+                    Span::styled(format!(" {} ", state.svc.alias), Style::default().fg(ACCENT).bold()),
+                    Span::styled(" [Esc] volver a logs", Style::default().fg(MUTED)),
+                ]);
+                render_buffer(
+                    f,
+                    app,
+                    Pane::Tasks,
+                    area,
+                    &state.task_log,
+                    state.task_dropped,
+                    20_000usize.saturating_add(state.task_log.len()),
+                    title,
+                );
+                return;
+            }
+        }
+    }
+
     if app.is_service(app.selected) {
         let state_index = app.selected;
         let states_handle = Arc::clone(&app.sup.states);
@@ -2928,22 +3893,64 @@ fn draw_live_logs(f: &mut Frame, app: &mut App, area: Rect) {
         };
         app.pane = Pane::Logs;
         let (glyph, color) = dashboard_status_glyph(state.status);
+        let is_focused = app.focus == FocusPane::Logs;
         let mut title = vec![
             Span::styled(format!(" {} ", glyph), Style::default().fg(color).bold()),
-            Span::styled("LIVE OUTPUT", Style::default().fg(TEXT).bold()),
             Span::styled(
-                format!("  {}  |  {} lines", state.svc.alias, state.logs.len()),
-                Style::default().fg(MUTED),
+                " LIVE OUTPUT ",
+                if is_focused {
+                    Style::default().fg(Color::Black).bg(OK).bold()
+                } else {
+                    Style::default().fg(TEXT).bold()
+                },
+            ),
+            Span::styled(
+                format!(" {} ", state.svc.alias),
+                Style::default().fg(TEXT).bold(),
             ),
         ];
+        if let Some(port) = state.svc.port {
+            title.push(Span::styled(
+                format!(":{} ", port),
+                Style::default().fg(ACCENT).bold(),
+            ));
+        }
+        if let Some(limits) = app.sup.heap_of(&state.svc) {
+            title.push(Span::styled(
+                format!("JVM {}/{}M ", limits.max_mb, limits.min_mb),
+                Style::default().fg(MUTED),
+            ));
+        }
+        if let Some(repo_idx) = app.repo_of(state_index) {
+            if let Ok(rows) = app.git.rows.lock() {
+                if let Some(row) = rows.get(repo_idx) {
+                    if row.scanned && !row.snap.branch.is_empty() {
+                        title.push(Span::styled(
+                            format!("⎇ {} ", row.snap.branch),
+                            Style::default().fg(ACCENT),
+                        ));
+                    }
+                }
+            }
+        }
+        if state.restarts > 0 {
+            title.push(Span::styled(
+                format!("{} restarts ", state.restarts),
+                Style::default().fg(BUSY),
+            ));
+        }
+        title.push(Span::styled(
+            format!("· {} lín. ", state.logs.len()),
+            Style::default().fg(DIM),
+        ));
         if let Some(filter) = &app.logs.filter {
             title.push(Span::styled(
-                format!("  filter:{}", filter),
+                format!("filter:{} ", filter),
                 Style::default().fg(BUSY),
             ));
         }
         if !app.logs.follow {
-            title.push(Span::styled("  paused", Style::default().fg(BUSY)));
+            title.push(Span::styled("paused ", Style::default().fg(BUSY)));
         }
         render_buffer(
             f,
@@ -2967,6 +3974,7 @@ fn draw_live_logs(f: &mut Frame, app: &mut App, area: Rect) {
                 .tenant_running
                 .load(std::sync::atomic::Ordering::SeqCst);
             app.pane = Pane::Logs;
+            let is_focused = app.focus == FocusPane::Logs;
             let mut title = vec![
                 Span::styled(
                     if is_running { " o " } else { " * " },
@@ -2974,7 +3982,14 @@ fn draw_live_logs(f: &mut Frame, app: &mut App, area: Rect) {
                         .fg(if is_running { BUSY } else { OK })
                         .bold(),
                 ),
-                Span::styled("TENANT MIGRATIONS", Style::default().fg(TEXT).bold()),
+                Span::styled(
+                    " TENANT MIGRATIONS ",
+                    if is_focused {
+                        Style::default().fg(Color::Black).bg(OK).bold()
+                    } else {
+                        Style::default().fg(TEXT).bold()
+                    },
+                ),
                 Span::styled(
                     format!("  {} lines  |  [T] re-ejecutar migraciones", logs.len()),
                     Style::default().fg(MUTED),
@@ -3000,7 +4015,27 @@ fn draw_live_logs(f: &mut Frame, app: &mut App, area: Rect) {
                 Line::from(title),
             );
         } else {
-            let block = panel("LIVE OUTPUT");
+            let is_focused = app.focus == FocusPane::Logs;
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Plain)
+                .border_style(if is_focused {
+                    Style::default().fg(OK).bold()
+                } else {
+                    Style::default().fg(BORDER)
+                })
+                .style(Style::default().bg(PANEL))
+                .title(Line::from(vec![
+                    Span::styled(
+                        " REPOSITORIO ",
+                        if is_focused {
+                            Style::default().fg(Color::Black).bg(OK).bold()
+                        } else {
+                            Style::default().fg(ACCENT).bold()
+                        },
+                    ),
+                    Span::styled(format!(" {} ", label), Style::default().fg(TEXT).bold()),
+                ]));
             let inner = block.inner(area);
             f.render_widget(block, area);
             let message = if is_bom {
@@ -3045,6 +4080,7 @@ fn draw_live_logs(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+#[allow(dead_code)]
 fn draw_command_activity(f: &mut Frame, app: &mut App, area: Rect) {
     let session = app.command_session.clone();
     let command_idle = {
@@ -3169,46 +4205,119 @@ fn dashboard_status_label(status: Status) -> &'static str {
     }
 }
 
-fn draw_command_bar(f: &mut Frame, app: &App, area: Rect) {
+fn draw_command_bar(f: &mut Frame, app: &mut App, area: Rect) {
+    app.activity.body = area;
+    let is_focused = app.focus == FocusPane::Activity;
+
     let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(BACKGROUND));
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(if is_focused {
+            Style::default().fg(OK).bold()
+        } else {
+            Style::default().fg(BORDER)
+        })
+        .style(Style::default().bg(PANEL))
+        .title(Line::from(vec![
+            Span::styled(
+                " COMANDOS ",
+                if is_focused {
+                    Style::default().fg(Color::Black).bg(OK).bold()
+                } else {
+                    Style::default().fg(MUTED).bold()
+                },
+            ),
+            if is_focused {
+                Span::styled(" [←→ seleccionar · Enter ejecutar · Esc volver] ", Style::default().fg(TEXT).bold())
+            } else {
+                Span::styled(" [Tab navegar] ", Style::default().fg(DIM))
+            },
+        ]));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    if inner.height == 0 {
+    if inner.height == 0 || inner.width == 0 {
         return;
     }
 
-    let line = if app.typing_command {
-        Line::from(vec![
+    if app.typing_command {
+        let line = Line::from(vec![
             Span::styled(" tg > ", Style::default().fg(ACCENT).bold()),
             Span::styled(
                 command_cursor_text(&app.command_input, app.command_cursor),
                 Style::default().fg(TEXT).bold(),
             ),
-        ])
-    } else if app.typing_filter {
-        Line::from(vec![
+            Span::styled("  [Enter] ejecutar  [Esc] cancelar", Style::default().fg(DIM)),
+        ]);
+        f.render_widget(Paragraph::new(line), inner);
+        return;
+    }
+
+    if app.typing_filter {
+        let line = Line::from(vec![
             Span::styled(" filter / ", Style::default().fg(BUSY).bold()),
             Span::styled(
                 app.logs.filter.as_deref().unwrap_or_default(),
                 Style::default().fg(TEXT),
             ),
             Span::styled("  [Enter] aplicar  [Esc] cancelar", Style::default().fg(DIM)),
-        ])
+        ]);
+        f.render_widget(Paragraph::new(line), inner);
+        return;
+    }
+
+    let total_chips = BottomCmd::ALL.len();
+    let max_visible_chips = (inner.width as usize / 13).max(1);
+    let start_chip = if is_focused && app.command_chip_index >= max_visible_chips {
+        app.command_chip_index.saturating_sub(max_visible_chips.saturating_sub(1))
     } else {
-        Line::from(vec![
-            Span::styled(" : ", Style::default().fg(ACCENT).bold()),
-            Span::styled("comando CLI", Style::default().fg(TEXT).bold()),
-            Span::styled("  ·  ", Style::default().fg(DIM)),
-            Span::styled(
-                "[t] tareas  ·  [T] tenant  ·  [b] build  ·  [/] filtrar  ·  [F] maximizar  ·  [?] ayuda  ·  [q] salir",
-                Style::default().fg(MUTED),
-            ),
-        ])
+        0
     };
-    f.render_widget(Paragraph::new(line), inner);
+
+    let mut spans = Vec::new();
+    if let Some(job) = app.busy.lock().expect("busy").clone() {
+        spans.push(Span::styled(
+            format!(" [RUNNING: {}] ", clip(&job, 20)),
+            Style::default().fg(BACKGROUND).bg(BUSY).bold(),
+        ));
+        spans.push(Span::raw(" "));
+    } else if command_is_running(app) {
+        spans.push(Span::styled(
+            " [RUNNING CLI] ",
+            Style::default().fg(BACKGROUND).bg(BUSY).bold(),
+        ));
+        spans.push(Span::raw(" "));
+    }
+
+    if start_chip > 0 {
+        spans.push(Span::styled("« ", Style::default().fg(DIM)));
+    }
+
+    for (offset, cmd) in BottomCmd::ALL[start_chip..].iter().enumerate() {
+        let i = start_chip + offset;
+        let selected = is_focused && i == app.command_chip_index;
+        if selected {
+            spans.push(Span::styled(
+                format!(" ▶[{}] {}◀ ", cmd.key(), cmd.label()),
+                Style::default().fg(Color::Black).bg(OK).bold(),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(" [{}] ", cmd.key()),
+                Style::default().fg(ACCENT).bold(),
+            ));
+            spans.push(Span::styled(
+                format!("{} ", cmd.label()),
+                Style::default().fg(TEXT),
+            ));
+        }
+        spans.push(Span::raw(" "));
+    }
+
+    if start_chip + max_visible_chips < total_chips {
+        spans.push(Span::styled("»", Style::default().fg(DIM)));
+    }
+
+    f.render_widget(Paragraph::new(Line::from(spans)), inner);
 }
 
 /// Command entry is a bottom sheet instead of a large centred modal. The project
@@ -3285,33 +4394,30 @@ fn draw_new_help(f: &mut Frame) {
         ))
     };
     let lines = vec![
-        section("PROJECTS"),
-        row("click / ↑ ↓", "select project / move cursor"),
-        row("Shift+click/Shift+↑↓", "select range of services (multi-selection)"),
-        row("space", "mark/unmark service (toggle batch mode)"),
-        row("*  /  V", "select/deselect all services"),
-        row("Esc", "clear selection / quit confirmation"),
-        row("a  r  s", "start, restart or stop (operates on marked if any)"),
-        row("b", "build selected/marked services or BOM"),
-        row("B", "rebuild BOM & restart active (or marked) services"),
-        row("C", "clean rebuild BOM & restart (asks confirmation)"),
-        row("l", "clear logs of selected or all marked services"),
-        row("t", "open the task launcher"),
-        row("T", "run svc-tenant migrations directly in LIVE OUTPUT"),
-        row("H", "hard reset: stop, delete targets and rebuild BOM"),
-        row("m", "edit JVM memory per backend service"),
-        row("M", "toggle terminal mouse capture"),
-        row("o  e", "open URL or project folder"),
+        section("NAVEGACIÓN Y SERVICIOS"),
+        row("↑  /  ↓", "navegar servicios (en lista) / scroll vertical (en logs)"),
+        row("Enter / → / Tab", "inspeccionar y enfocar visor de logs del servicio"),
+        row("Esc / ←", "volver del visor de logs a la lista de servicios"),
+        row("Shift+click/↑↓", "selección múltiple en rango"),
+        row("space", "marcar/desmarcar servicio para operaciones en lote"),
+        row("*  /  V", "marcar/desmarcar todos los servicios"),
+        row("a  r  s", "arrancar, reiniciar o parar servicio(s)"),
+        row("b  /  B", "compilar servicio/BOM (o BOM + restart con 'B')"),
+        row("C", "recompilación clean del BOM desde cero"),
+        row("l  /  L", "limpiar logs del servicio actual / de todos"),
+        row("t  /  T", "lanzador de tareas / migraciones tenant"),
+        row("m  /  M", "memoria JVM / alternar captura de ratón"),
+        row("o  /  e", "abrir URL en navegador / abrir carpeta"),
         Line::from(""),
-        section("LOGS & OUTPUT"),
-        row("F / Tab", "toggle 100% full-screen maximized logs"),
-        row("←  /  →", "pan logs horizontally (view full lines)"),
-        row("Shift+wheel", "scroll logs horizontally"),
-        row("Home / End", "jump to start / jump to live tail"),
-        row("drag", "select and copy visible log lines"),
-        row("y", "copy selected project output"),
-        row("/  f", "filter or follow live logs"),
-        row("wheel", "scroll the live output"),
+        section("LOGS Y SALIDA EN VIVO"),
+        row("↑  /  ↓", "scroll vertical línea a línea (pausa auto-follow)"),
+        row("←  /  →", "scroll horizontal (pan columnas)"),
+        row("PageUp/PageDown", "scroll por páginas en logs"),
+        row("Home / End", "ir al inicio / ir al final (reanuda follow)"),
+        row("f", "alternar auto-follow / scroll libre"),
+        row("F  /  Z", "maximizar logs al 100% de la pantalla"),
+        row("drag / y", "seleccionar texto / copiar salida al portapapeles"),
+        row("/", "filtrar logs (ej: /ERROR)"),
         Line::from(""),
         section("COMMAND CENTER"),
         row(":", "write and run any tg command in the panel"),
@@ -3995,6 +5101,10 @@ fn render_buffer(
     source: usize,
     title: Line,
 ) {
+    let is_focused = match target {
+        Pane::Logs => app.focus == FocusPane::Logs,
+        _ => app.focus == FocusPane::Activity,
+    };
     let view = output_view_mut(app, target);
     // Rebuild the filtered index list only when something it depends on changed.
     let key = (source, view.filter.clone(), buffer.len(), dropped);
@@ -4020,13 +5130,34 @@ fn render_buffer(
 
     let h_scroll = view.horizontal_scroll;
     let mut title_line = title;
-    if let Some((lo, hi)) = sel_range {
-        let count = view.filtered.iter().filter(|i| **i >= lo && **i <= hi).count();
-        if count > 0 {
-            title_line.spans.push(Span::styled(
-                format!("  [{} lín. selec. · 'y' copiar · Esc limpiar]", count),
-                Style::default().fg(ACCENT).bold(),
-            ));
+    if let Some((start, end)) = sel_range {
+        if start.line == end.line {
+            let count = end.col.saturating_sub(start.col);
+            if count > 0 {
+                title_line.spans.push(Span::styled(
+                    format!("  [{} carac. selec. · 'y' copiar · Esc limpiar]", count),
+                    Style::default().fg(ACCENT).bold(),
+                ));
+            }
+        } else {
+            // While frozen, count inside the snapshot (the live index is stale).
+            let count = if let Some(frozen) = &view.frozen {
+                match (
+                    frozen.rows.iter().position(|&l| l == start.line),
+                    frozen.rows.iter().position(|&l| l == end.line),
+                ) {
+                    (Some(a), Some(b)) => a.abs_diff(b) + 1,
+                    _ => 0,
+                }
+            } else {
+                view.filtered.iter().filter(|i| **i >= start.line && **i <= end.line).count()
+            };
+            if count > 0 {
+                title_line.spans.push(Span::styled(
+                    format!("  [{} lín. selec. · 'y' copiar · Esc limpiar]", count),
+                    Style::default().fg(ACCENT).bold(),
+                ));
+            }
         }
     }
     if h_scroll > 0 {
@@ -4039,13 +5170,65 @@ fn render_buffer(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(BORDER))
+        .border_style(if is_focused {
+            Style::default().fg(OK).bold()
+        } else {
+            Style::default().fg(BORDER)
+        })
         .style(Style::default().bg(PANEL))
         .title(title_line);
     let inner = block.inner(area);
 
-    let total = view.filtered.len();
     let height = inner.height.max(1) as usize;
+
+    // Frozen mouse gesture: draw the press-time snapshot verbatim. The live
+    // buffer keeps streaming underneath, but the picture (and the highlight)
+    // must not move until release.
+    if view.frozen.is_some() {
+        let (rows, text) = {
+            let frozen = view.frozen.as_ref().expect("frozen snapshot");
+            (frozen.rows.clone(), frozen.text.clone())
+        };
+        view.on_screen.clear();
+        view.on_screen.extend(rows.iter().copied());
+        let mut lines: Vec<Line> = Vec::with_capacity(rows.len());
+        for (idx, _abs) in rows.iter().enumerate() {
+            let raw_text: &str = text.get(idx).map(String::as_str).unwrap_or("");
+            let sel_for_line = sel_range.and_then(|(s, e)| {
+                let s_idx = rows.iter().position(|&l| l == s.line)?;
+                let e_idx = rows.iter().position(|&l| l == e.line)?;
+                let (lo, hi) = if s_idx <= e_idx { (s_idx, e_idx) } else { (e_idx, s_idx) };
+                if idx < lo || idx > hi {
+                    return None;
+                }
+                let total_chars = raw_text.chars().count();
+                let col_start = if idx == s_idx { s.col.min(total_chars) } else { 0 };
+                let col_end = if idx == e_idx { e.col.min(total_chars) } else { total_chars };
+                (col_start <= col_end).then_some((col_start, col_end))
+            });
+            lines.push(Line::from(output_line_spans(raw_text, h_scroll, sel_for_line)));
+        }
+        view.body = inner;
+
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(lines), inner);
+
+        // Scrollbar over the frozen window, pinned at the top.
+        if rows.len() > height {
+            let mut sb = ScrollbarState::new(rows.len()).position(0);
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(Style::new().fg(DIM)),
+                area,
+                &mut sb,
+            );
+        }
+        return;
+    }
+
+    let total = view.filtered.len();
     let max_scroll = total.saturating_sub(height);
     let scroll = view.scroll.min(max_scroll);
     let end = total.saturating_sub(scroll);
@@ -4056,47 +5239,23 @@ fn render_buffer(
     for abs in &view.filtered[start..end] {
         view.on_screen.push(*abs);
         let raw_text: &str = &buffer[*abs];
-        let is_continuation = is_block_continuation(raw_text);
-        let is_selected = sel_range
-            .map(|(lo, hi)| *abs >= lo && *abs <= hi)
-            .unwrap_or(false);
 
-        let text = if h_scroll > 0 {
-            let total_chars = raw_text.chars().count();
-            if h_scroll < total_chars {
-                raw_text.chars().skip(h_scroll).collect::<String>()
+        let sel_for_line = sel_range.and_then(|(s, e)| {
+            if *abs < s.line || *abs > e.line {
+                None
             } else {
-                String::new()
+                let total_chars = raw_text.chars().count();
+                let col_start = if *abs == s.line { s.col.min(total_chars) } else { 0 };
+                let col_end = if *abs == e.line { e.col.min(total_chars) } else { total_chars };
+                if col_start <= col_end {
+                    Some((col_start, col_end))
+                } else {
+                    None
+                }
             }
-        } else {
-            raw_text.to_string()
-        };
+        });
 
-        let mut spans: Vec<Span> = Vec::with_capacity(2);
-        if is_selected {
-            spans.push(Span::styled("▌ ", Style::default().fg(Color::Yellow).bold()));
-            spans.push(Span::styled(
-                text,
-                Style::default().bg(ACCENT).fg(Color::Black).bold(),
-            ));
-        } else {
-            let gutter = if raw_text.starts_with("!!") || raw_text.contains("ERROR") || raw_text.contains("CONFLICTO") {
-                Span::styled("▌ ", Style::default().fg(BAD).bold())
-            } else if raw_text.starts_with("==") {
-                Span::styled("▌ ", Style::default().fg(ACCENT).bold())
-            } else if raw_text.contains("WARN") {
-                Span::styled("▌ ", Style::default().fg(BUSY).bold())
-            } else if raw_text.contains("Started") || raw_text.contains("Tomcat started") {
-                Span::styled("▌ ", Style::default().fg(OK).bold())
-            } else if is_continuation {
-                Span::styled("│ ", Style::default().fg(DIM))
-            } else {
-                Span::styled("  ", Style::default())
-            };
-            spans.push(gutter);
-            spans.push(Span::styled(text, level_style(raw_text)));
-        }
-        lines.push(Line::from(spans));
+        lines.push(Line::from(output_line_spans(raw_text, h_scroll, sel_for_line)));
     }
     view.body = inner;
 
@@ -4115,6 +5274,43 @@ fn render_buffer(
             &mut sb,
         );
     }
+}
+
+/// Styled spans for one output row: highlighted selection, else the gutter plus
+/// level colouring. Shared by the live viewport and the frozen drag snapshot.
+fn output_line_spans(raw_text: &str, h_scroll: usize, sel: Option<(usize, usize)>) -> Vec<Span> {
+    let (prefix, selected, suffix) = split_line_by_selection(raw_text, h_scroll, sel);
+    let mut spans: Vec<Span> = Vec::with_capacity(4);
+    if !selected.is_empty() {
+        spans.push(Span::styled("▌ ", Style::default().fg(Color::Yellow).bold()));
+        if !prefix.is_empty() {
+            spans.push(Span::styled(prefix, level_style(raw_text)));
+        }
+        spans.push(Span::styled(
+            selected,
+            Style::default().bg(ACCENT).fg(Color::Black).bold(),
+        ));
+        if !suffix.is_empty() {
+            spans.push(Span::styled(suffix, level_style(raw_text)));
+        }
+    } else {
+        let gutter = if raw_text.starts_with("!!") || raw_text.contains("ERROR") || raw_text.contains("CONFLICTO") {
+            Span::styled("▌ ", Style::default().fg(BAD).bold())
+        } else if raw_text.starts_with("==") {
+            Span::styled("▌ ", Style::default().fg(ACCENT).bold())
+        } else if raw_text.contains("WARN") {
+            Span::styled("▌ ", Style::default().fg(BUSY).bold())
+        } else if raw_text.contains("Started") || raw_text.contains("Tomcat started") {
+            Span::styled("▌ ", Style::default().fg(OK).bold())
+        } else if is_block_continuation(raw_text) {
+            Span::styled("│ ", Style::default().fg(DIM))
+        } else {
+            Span::styled("  ", Style::default())
+        };
+        spans.push(gutter);
+        spans.push(Span::styled(prefix, level_style(raw_text)));
+    }
+    spans
 }
 
 /// Cheap output colouring: level keywords only, no allocation.
@@ -4698,11 +5894,13 @@ fn draw_help(f: &mut Frame) {
         row("tab", "cambiar de flujo: log · tareas · comandos"),
         row(
             "arrastrar",
-            "seleccionar y copiar al soltar   ·   y  copiar todo",
+            "seleccionar y copiar al soltar (la vista se congela para apuntar)",
         ),
+        row("y", "copiar la selección o la salida"),
         row("l  L", "limpiar este flujo · limpiar todo"),
         row("/  f", "filtrar · seguir el final o scroll libre"),
         row("rueda", "desplazar   ·   PgUp PgDn   ·   Inicio Fin"),
+        row("Shift+rueda / Alt+rueda", "desplazar horizontal"),
         row(
             "M  ctrl+l",
             "liberar el ratón · repintar si algo se ve raro",
@@ -4885,12 +6083,13 @@ mod tests {
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|frame| draw(frame, &mut app)).unwrap();
 
+        let act_row = app.activity.body.y + 1;
         handle_mouse(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::ScrollUp,
                 column: 98,
-                row: 20,
+                row: act_row,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -5215,7 +6414,7 @@ mod tests {
         app.logs.body = Rect::new(10, 5, 80, 20);
         app.logs.on_screen = (100..120).collect();
 
-        // 1. Single click on row 6 -> granular single-line selection (101, 101)
+        // 1. Single click on row 6, col 15 -> anchor at (line 101, col 3)
         handle_mouse(
             &mut app,
             MouseEvent {
@@ -5225,37 +6424,286 @@ mod tests {
                 modifiers: KeyModifiers::empty(),
             },
         );
-        assert_eq!(app.logs.selection, Some((101, 101)));
+        assert_eq!(
+            app.logs.selection,
+            Some((LogPos { line: 101, col: 3 }, LogPos { line: 101, col: 3 }))
+        );
 
-        // 2. Drag to row 8 -> granular range selection (101, 103)
+        // 2. Drag to row 8, col 25 -> substring selection across lines (101:3 .. 103:13)
         handle_mouse(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::Drag(MouseButton::Left),
-                column: 15,
+                column: 25,
                 row: 8,
                 modifiers: KeyModifiers::empty(),
             },
         );
-        assert_eq!(app.logs.selection, Some((101, 103)));
+        assert_eq!(
+            app.logs.selection,
+            Some((LogPos { line: 101, col: 3 }, LogPos { line: 103, col: 13 }))
+        );
 
-        // 3. Mouse up ends dragging
+        // 3. Mouse up copies and ends the gesture: selection cleared, viewport
+        // unfrozen, follow restored (it was on before the press).
+        app.logs.follow = true;
+        app.last_click = None;
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 15,
+                row: 6,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert!(app.logs.frozen.is_some());
+        assert!(!app.logs.follow);
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 25,
+                row: 8,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
         handle_mouse(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
-                column: 15,
+                column: 25,
                 row: 8,
                 modifiers: KeyModifiers::empty(),
             },
         );
         assert_eq!(app.logs.dragging, false);
-        assert_eq!(app.logs.selection, Some((101, 103)));
+        assert_eq!(app.logs.selection, None);
+        assert!(app.logs.frozen.is_none());
+        assert!(app.logs.follow);
 
         // 4. Pressing Esc clears the log selection
         esc(&mut app);
         assert_eq!(app.logs.selection, None);
-        assert_eq!(app.overlay.is_open(), false);
+    }
+
+    #[test]
+    fn frozen_drag_ignores_streaming_logs() {
+        let mut app = test_app();
+        app.logs.body = Rect::new(10, 5, 80, 20);
+        app.logs.on_screen = (100..120).collect();
+        app.logs.follow = true;
+        // Real text in the supervisor buffer for the frozen window.
+        {
+            let mut states = app.sup.states.lock().unwrap();
+            let st = states.get_mut(app.selected).expect("selected service");
+            st.logs.clear();
+            for i in 0..120 {
+                st.logs.push_back(format!("linea {:03}", i));
+            }
+        }
+        app.logs.on_screen = (100..120).collect();
+
+        // Press freezes the window and pauses follow.
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 15,
+                row: 6,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert!(!app.logs.follow);
+        let frozen = app.logs.frozen.as_ref().expect("frozen on press");
+        assert_eq!(frozen.rows, (100..120).collect::<Vec<_>>());
+        assert_eq!(frozen.text[1], "linea 101");
+        assert!(frozen.follow_before);
+
+        // 200 lines stream in mid-drag: the frozen mapping must not move.
+        {
+            let mut states = app.sup.states.lock().unwrap();
+            let st = states.get_mut(app.selected).expect("selected service");
+            for i in 120..320 {
+                st.logs.push_back(format!("linea {:03}", i));
+            }
+        }
+        let pos = frozen_pos_at(&app, Pane::Logs, 25, 8).expect("frozen pos");
+        assert_eq!(pos.line, 103, "la fila 8 sigue siendo la línea 103 aunque llegaron 200 líneas");
+        // Simulate the next frame: follow re-renders the tail window, so the
+        // live mapping now points elsewhere (the bug being fixed).
+        app.logs.on_screen = (300..320).collect();
+        let live = drag_pos_at(&app, Pane::Logs, 25, 8).expect("live pos");
+        assert_eq!(live.line, 303);
+        // Restore the frozen picture for the drag below (render would draw it).
+        app.logs.on_screen = (100..120).collect();
+
+        // Drag endpoint resolves against the snapshot.
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 25,
+                row: 8,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        let (a, b) = app.logs.selection.expect("drag selection");
+        assert_eq!(a.line, 101);
+        assert_eq!(b.line, 103);
+
+        // The copy source is the press-time text, not the shifted buffer.
+        // Anchor col is 3 ("linea 101"[3..] == "ea 101"), end col 9 (full line).
+        let text = frozen_copy_text(&app.logs).expect("frozen copy text");
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "ea 101", "copia la línea 101 anclada en col 3");
+        assert_eq!(lines[1], "linea 102");
+        assert_eq!(lines[2], "linea 103");
+
+        // Release copies, clears and unfreezes back to live.
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 25,
+                row: 8,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert!(app.logs.frozen.is_none());
+        assert!(app.logs.follow);
+        assert_eq!(app.logs.selection, None);
+    }
+
+    #[test]
+    fn frozen_copy_needs_no_clipboard_for_empty_snapshot() {
+        let mut app = test_app();
+        app.logs.body = Rect::new(10, 5, 80, 20);
+        // Empty supervisor buffer: snapshot text is all empty strings.
+        app.logs.on_screen = (0..5).collect();
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 15,
+                row: 5,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 25,
+                row: 7,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        // Nothing real selected: no copy text, and release must not touch the
+        // clipboard (headless-safe).
+        assert_eq!(frozen_copy_text(&app.logs), None);
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 25,
+                row: 7,
+                modifiers: KeyModifiers::empty(),
+            },
+        );
+        assert!(app.logs.frozen.is_none());
+    }
+
+    #[test]
+    fn wheel_scrolls_vertical_plain_and_horizontal_with_shift_or_alt() {
+        let mut app = test_app();
+        app.logs.body = Rect::new(10, 5, 80, 20);
+        let wheel = |kind, modifiers| MouseEvent {
+            kind,
+            column: 20,
+            row: 10,
+            modifiers,
+        };
+        // Plain wheel: vertical scroll, pauses follow.
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, KeyModifiers::empty()));
+        assert!(!app.logs.follow);
+        assert_eq!(app.logs.scroll, 3);
+        assert_eq!(app.logs.horizontal_scroll, 0);
+        // Shift+wheel: horizontal.
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, KeyModifiers::SHIFT));
+        assert_eq!(app.logs.horizontal_scroll, 8);
+        assert_eq!(app.logs.scroll, 3);
+        // Alt+wheel: same horizontal fallback.
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, KeyModifiers::ALT));
+        assert_eq!(app.logs.horizontal_scroll, 0);
+        assert_eq!(app.logs.scroll, 3);
+    }
+
+    #[test]
+    fn word_bounds_and_token_selection() {
+        let line = "2026-09-08 10:15:32 ERROR [auth-service] Connection refused to db:5432";
+        // Click on "ERROR" (index 22)
+        assert_eq!(find_word_bounds(line, 22), (20, 25));
+        assert_eq!(&line[20..25], "ERROR");
+
+        // Click inside "[auth-service]" (index 30) -> bracket stripped
+        assert_eq!(find_word_bounds(line, 30), (27, 39));
+        assert_eq!(&line[27..39], "auth-service");
+
+        // Click on "db:5432" (index 65)
+        assert_eq!(find_word_bounds(line, 65), (63, 70));
+        assert_eq!(&line[63..70], "db:5432");
+    }
+
+    #[test]
+    fn split_line_by_selection_slices_correctly() {
+        let text = "Hello World From TechGrow";
+        // Select "World" (indices 6..11)
+        let (prefix, selected, suffix) = split_line_by_selection(text, 0, Some((6, 11)));
+        assert_eq!(prefix, "Hello ");
+        assert_eq!(selected, "World");
+        assert_eq!(suffix, " From TechGrow");
+
+        // With horizontal scroll = 8 (view starts at 'r' in "World")
+        let (prefix_scrolled, selected_scrolled, suffix_scrolled) =
+            split_line_by_selection(text, 8, Some((6, 11)));
+        assert_eq!(prefix_scrolled, "");
+        assert_eq!(selected_scrolled, "rld");
+        assert_eq!(suffix_scrolled, " From TechGrow");
+    }
+
+    #[test]
+    fn keyboard_cursor_substring_selection() {
+        let mut app = test_app();
+        app.focus = FocusPane::Logs;
+        app.focused_output = Pane::Logs;
+        app.logs.cursor = LogPos { line: 10, col: 5 };
+
+        // Shift+Right expands substring selection by 1 character
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(
+            app.logs.selection,
+            Some((LogPos { line: 10, col: 5 }, LogPos { line: 10, col: 6 }))
+        );
+
+        // Shift+Right again
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(
+            app.logs.selection,
+            Some((LogPos { line: 10, col: 5 }, LogPos { line: 10, col: 7 }))
+        );
+
+        // Shift+Left shrinks selection back
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(
+            app.logs.selection,
+            Some((LogPos { line: 10, col: 5 }, LogPos { line: 10, col: 6 }))
+        );
+
+        // Esc clears selection
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.logs.selection, None);
     }
 
     #[test]
@@ -5363,6 +6811,7 @@ mod tests {
     #[test]
     fn horizontal_log_scroll_and_reset() {
         let mut app = test_app();
+        app.focus = FocusPane::Logs;
         app.focused_output = Pane::Logs;
         assert_eq!(app.logs.horizontal_scroll, 0);
 
@@ -5383,6 +6832,72 @@ mod tests {
     }
 
     #[test]
+    fn focus_navigation_between_projects_and_logs() {
+        let mut app = test_app();
+        assert_eq!(app.focus, FocusPane::Projects);
+
+        // Enter switches focus to Logs
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Logs);
+
+        // Esc returns focus to Projects
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Projects);
+
+        // Right switches focus to Logs from Projects
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Logs);
+
+        // Left at col 0 returns focus to Projects
+        assert_eq!(app.logs.horizontal_scroll, 0);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Projects);
+
+        // Tab cycles: without activity rail, Projects <-> Logs
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Logs);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Projects);
+
+        // With activity rail visible: Projects -> Logs -> Activity -> Projects
+        app.logs.body = Rect::new(0, 0, 80, 20);
+        app.activity.body = Rect::new(80, 0, 30, 20);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Logs);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Activity);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Projects);
+    }
+
+    #[test]
+    fn vertical_log_scroll_in_logs_focus() {
+        let mut app = test_app();
+        app.focus = FocusPane::Logs;
+        app.focused_output = Pane::Logs;
+        assert!(app.logs.follow);
+        assert_eq!(app.logs.scroll, 0);
+
+        // Up arrow scrolls up and pauses follow
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.logs.scroll, 1);
+        assert!(!app.logs.follow);
+
+        // Up again
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.logs.scroll, 2);
+
+        // Down scrolls down
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.logs.scroll, 1);
+
+        // Down to 0 resumes follow
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.logs.scroll, 0);
+        assert!(app.logs.follow);
+    }
+
+    #[test]
     fn tenant_logs_in_live_output() {
         let app = test_app();
         {
@@ -5391,5 +6906,115 @@ mod tests {
             logs.push_back("Schema \"public\" is up to date. No migration necessary.".to_string());
         }
         assert_eq!(app.tenant_logs.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bottom_command_bar_chip_navigation() {
+        let mut app = test_app();
+        app.focus = FocusPane::Activity;
+        assert_eq!(app.command_chip_index, 0);
+
+        // Right arrow moves to next chip
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.command_chip_index, 1);
+
+        // Left arrow moves back
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.command_chip_index, 0);
+
+        // Left arrow wraps around to last chip
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.command_chip_index, BottomCmd::ALL.len() - 1);
+
+        // Right wraps back to 0
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.command_chip_index, 0);
+
+        // Up arrow returns focus to Logs
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Logs);
+
+        // Esc returns focus to Projects
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Projects);
+    }
+
+    #[test]
+    fn frame_renders_without_literal_activo_badge() {
+        let mut app = test_app();
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = term.backend().buffer();
+        let content: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(!content.contains("[ACTIVO]"));
+    }
+
+    #[test]
+    fn mouse_shift_wheel_and_horizontal_scroll() {
+        let mut app = test_app();
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        assert_eq!(app.logs.horizontal_scroll, 0);
+
+        // ScrollDown with Shift scrolls right
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 55,
+                row: 15,
+                modifiers: KeyModifiers::SHIFT,
+            },
+        );
+        assert_eq!(app.logs.horizontal_scroll, 8);
+
+        // ScrollDown with Shift again
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 55,
+                row: 15,
+                modifiers: KeyModifiers::SHIFT,
+            },
+        );
+        assert_eq!(app.logs.horizontal_scroll, 16);
+
+        // ScrollUp with Shift scrolls left
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 55,
+                row: 15,
+                modifiers: KeyModifiers::SHIFT,
+            },
+        );
+        assert_eq!(app.logs.horizontal_scroll, 8);
+
+        // ScrollRight scrolls right
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollRight,
+                column: 55,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.logs.horizontal_scroll, 16);
+
+        // ScrollLeft scrolls left
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollLeft,
+                column: 55,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.logs.horizontal_scroll, 8);
     }
 }

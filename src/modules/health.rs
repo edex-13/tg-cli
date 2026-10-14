@@ -1,8 +1,9 @@
-//! Readiness probing against Spring Boot actuator endpoints.
+//! Readiness probing against HTTP health endpoints.
 //!
 //! Deliberately dependency-free: a plain TCP connection plus a hand-written HTTP/1.0
-//! request is all `/actuator/health` needs, and it lets the poll interval drop to a
-//! fraction of a second instead of the three-second `Start-Sleep` the script used.
+//! request is all `/actuator/health` (or `/health/live` on the FastAPI agents)
+//! needs, and it lets the poll interval drop to a fraction of a second instead of
+//! the three-second `Start-Sleep` the script used.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -39,9 +40,12 @@ pub fn probe_path(port: u16, path: Option<&str>) -> Probe {
     }
 }
 
+/// Default health path for Spring Boot services.
+pub const DEFAULT_MAVEN_HEALTH_PATH: &str = "/actuator/health";
+
 /// One health probe against `127.0.0.1:<port>/actuator/health`.
 pub fn probe(port: u16) -> Probe {
-    probe_http(port, "/actuator/health")
+    probe_http(port, DEFAULT_MAVEN_HEALTH_PATH)
 }
 
 fn probe_http(port: u16, path: &str) -> Probe {
@@ -107,10 +111,25 @@ pub fn wait_until_up<F>(port: u16, timeout: Duration, mut on_tick: F) -> Ready
 where
     F: FnMut(Duration, Probe),
 {
+    wait_until_up_path(port, Some(DEFAULT_MAVEN_HEALTH_PATH), timeout, &mut on_tick)
+}
+
+/// Same as [`wait_until_up`] but against an explicit health path (or `None`
+/// for a TCP-only check). This is the poller `tg up` gates should use once
+/// `health_path` is configurable per service.
+pub fn wait_until_up_path<F>(
+    port: u16,
+    path: Option<&str>,
+    timeout: Duration,
+    mut on_tick: F,
+) -> Ready
+where
+    F: FnMut(Duration, Probe),
+{
     let start = Instant::now();
     let mut last_tick = Instant::now() - Duration::from_secs(1);
     loop {
-        let p = probe(port);
+        let p = probe_path(port, path);
         if p == Probe::Up {
             return Ready::Up(start.elapsed());
         }
@@ -203,5 +222,52 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(probe(port), Probe::NotReady);
+    }
+
+    #[test]
+    fn custom_path_only_up_on_its_own_endpoint() {
+        use std::io::Read as _;
+        // Mimics a FastAPI agent: 200 on /health/live, 404 elsewhere.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(20) {
+                if let Ok(mut stream) = stream {
+                    let mut req = [0u8; 1024];
+                    let n = stream.read(&mut req).unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&req[..n]).into_owned();
+                    let body = if req_text.contains("GET /health/live ") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"UP\"}"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\n\r\n{}"
+                    };
+                    let _ = stream.write_all(body.as_bytes());
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            probe_path(port, Some("/health/live")),
+            Probe::Up,
+            "el path del agente debe dar Up"
+        );
+        assert_eq!(
+            probe_path(port, Some("/actuator/health")),
+            Probe::NotReady,
+            "sin alias de actuator, el default de Spring no debe colarse como Up"
+        );
+        // TCP-only check still reports Up once something listens.
+        assert_eq!(probe_path(port, None), Probe::Up);
+    }
+
+    #[test]
+    fn wait_path_times_out_when_path_never_matches() {
+        let r = wait_until_up_path(
+            1,
+            Some("/health/live"),
+            Duration::from_millis(600),
+            |_, _| {},
+        );
+        assert!(matches!(r, Ready::TimedOut));
     }
 }

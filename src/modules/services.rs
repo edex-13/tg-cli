@@ -46,28 +46,34 @@ pub struct Service {
     pub root: Root,
     /// Optional command override from tg.toml.
     pub custom_command: Option<String>,
+    /// Optional health endpoint override from tg.toml (`health_path`).
+    /// `None` means "use the runner default"; an empty string forces a
+    /// TCP-only check. This is what lets non-Spring services such as the
+    /// FastAPI agents (`/health/live`) report readiness without faking an
+    /// `/actuator/health` alias that would hide the configuration problem.
+    pub health_path_override: Option<String>,
 }
 
 /// Hardcoded fallback service definitions.
 fn hardcoded_services() -> Vec<Service> {
     vec![
-        Service { alias: "config".into(),       full: "servidor-configuracion".into(), dir: "svc-servidor-configuracion".into(), port: Some(8071), core: true,  gate: true,  runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "auth".into(),         full: "servidor-autenticacion".into(), dir: "svc-servidor-autenticacion".into(), port: Some(8073), core: true,  gate: true,  runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "gateway".into(),      full: "servidor-gateway".into(),       dir: "svc-servidor-gateway".into(),       port: Some(8072), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "usuarios".into(),     full: "servicio-usuarios".into(),      dir: "svc-usuarios".into(),               port: Some(8080), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "inventarios".into(),  full: "servicio-inventarios".into(),   dir: "svc-inventarios".into(),            port: Some(8081), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "facturacion".into(),  full: "servicio-facturacion".into(),   dir: "svc-facturacion".into(),            port: Some(8082), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "contabilidad".into(), full: "servicio-contabilidad".into(),  dir: "svc-contabilidad".into(),           port: Some(8083), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "pos".into(),          full: "servicio-pos".into(),           dir: "svc-pos".into(),                    port: Some(8086), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "organizacion".into(), full: "servicio-organizacion".into(),  dir: "svc-organizacion".into(),           port: Some(8084), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "reportes".into(),     full: "servicio-reportes".into(),      dir: "svc-reportes".into(),               port: Some(8090), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "admin".into(),        full: "servicio-admin".into(),         dir: "svc-admin".into(),                  port: Some(8075), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
-        Service { alias: "bff".into(),          full: "servicio-bff-web".into(),       dir: "svc-bff-web".into(),                port: Some(8074), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None },
+        Service { alias: "config".into(),       full: "servidor-configuracion".into(), dir: "svc-servidor-configuracion".into(), port: Some(8071), core: true,  gate: true,  runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "auth".into(),         full: "servidor-autenticacion".into(), dir: "svc-servidor-autenticacion".into(), port: Some(8073), core: true,  gate: true,  runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "gateway".into(),      full: "servidor-gateway".into(),       dir: "svc-servidor-gateway".into(),       port: Some(8072), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "usuarios".into(),     full: "servicio-usuarios".into(),      dir: "svc-usuarios".into(),               port: Some(8080), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "inventarios".into(),  full: "servicio-inventarios".into(),   dir: "svc-inventarios".into(),            port: Some(8081), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "facturacion".into(),  full: "servicio-facturacion".into(),   dir: "svc-facturacion".into(),            port: Some(8082), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "contabilidad".into(), full: "servicio-contabilidad".into(),  dir: "svc-contabilidad".into(),           port: Some(8083), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "pos".into(),          full: "servicio-pos".into(),           dir: "svc-pos".into(),                    port: Some(8086), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "organizacion".into(), full: "servicio-organizacion".into(),  dir: "svc-organizacion".into(),           port: Some(8084), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "reportes".into(),     full: "servicio-reportes".into(),      dir: "svc-reportes".into(),               port: Some(8090), core: false, gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "admin".into(),        full: "servicio-admin".into(),         dir: "svc-admin".into(),                  port: Some(8075), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
+        Service { alias: "bff".into(),          full: "servicio-bff-web".into(),       dir: "svc-bff-web".into(),                port: Some(8074), core: true,  gate: false, runner: Runner::Maven, root: Root::Backend, custom_command: None, health_path_override: None },
         // The Angular app: after the backend, because it talks to everything above it.
-        Service { alias: "front".into(),        full: "app-gestion-servicios-alimentacion".into(), dir: "app-gestion-servicios-alimentacion".into(), port: Some(4200), core: true, gate: false, runner: Runner::Npm, root: Root::Frontend, custom_command: None },
+        Service { alias: "front".into(),        full: "app-gestion-servicios-alimentacion".into(), dir: "app-gestion-servicios-alimentacion".into(), port: Some(4200), core: true, gate: false, runner: Runner::Npm, root: Root::Frontend, custom_command: None, health_path_override: None },
         // The UI library's Storybook. Independent of the backend, so it is optional and
         // goes last: you turn it on when you are working on components.
-        Service { alias: "storybook".into(),    full: "tg-ui-angular (storybook)".into(), dir: "tg-ui-angular".into(), port: Some(6006), core: false, gate: false, runner: Runner::Storybook, root: Root::Frontend, custom_command: None },
+        Service { alias: "storybook".into(),    full: "tg-ui-angular (storybook)".into(), dir: "tg-ui-angular".into(), port: Some(6006), core: false, gate: false, runner: Runner::Storybook, root: Root::Frontend, custom_command: None, health_path_override: None },
     ]
 }
 
@@ -83,6 +89,7 @@ pub fn tenant() -> Service {
         runner: Runner::Maven,
         root: Root::Backend,
         custom_command: None,
+        health_path_override: None,
     }
 }
 
@@ -104,32 +111,70 @@ const EXTRA_ALIASES: &[(&str, &str)] = &[
     ("sb", "storybook"),
 ];
 
+#[cfg(test)]
+thread_local! {
+    static LOADED_SERVICES: std::cell::RefCell<Option<Vec<Service>>> = const { std::cell::RefCell::new(None) };
+    static LOADED_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(test))]
 static LOADED_SERVICES: RwLock<Option<Vec<Service>>> = RwLock::new(None);
+#[cfg(not(test))]
 static LOADED_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Set loaded services dynamically.
 pub fn set_services(svcs: Vec<Service>) {
-    let mut lock = LOADED_SERVICES.write().unwrap();
-    *lock = Some(svcs);
+    #[cfg(test)]
+    LOADED_SERVICES.with(|cell| *cell.borrow_mut() = Some(svcs));
+    #[cfg(not(test))]
+    {
+        let mut lock = LOADED_SERVICES.write().unwrap();
+        *lock = Some(svcs);
+    }
 }
 
 /// Reset loaded services to default/uninitialized.
 pub fn reset_services() {
-    let mut lock = LOADED_SERVICES.write().unwrap();
-    *lock = None;
-    let mut root_lock = LOADED_ROOT.write().unwrap();
-    *root_lock = None;
+    #[cfg(test)]
+    {
+        LOADED_SERVICES.with(|cell| *cell.borrow_mut() = None);
+        LOADED_ROOT.with(|cell| *cell.borrow_mut() = None);
+    }
+    #[cfg(not(test))]
+    {
+        let mut lock = LOADED_SERVICES.write().unwrap();
+        *lock = None;
+        let mut root_lock = LOADED_ROOT.write().unwrap();
+        *root_lock = None;
+    }
 }
 
 pub fn project_root() -> Option<PathBuf> {
-    LOADED_ROOT.read().unwrap().clone()
+    #[cfg(test)]
+    {
+        LOADED_ROOT.with(|cell| cell.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        LOADED_ROOT.read().unwrap().clone()
+    }
 }
 
 fn get_services() -> Vec<Service> {
-    let lock = LOADED_SERVICES.read().unwrap();
-    match lock.as_ref() {
-        Some(s) => s.clone(),
-        None => hardcoded_services(),
+    #[cfg(test)]
+    {
+        LOADED_SERVICES.with(|cell| match cell.borrow().as_ref() {
+            Some(s) => s.clone(),
+            None => hardcoded_services(),
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let lock = LOADED_SERVICES.read().unwrap();
+        match lock.as_ref() {
+            Some(s) => s.clone(),
+            None => hardcoded_services(),
+        }
     }
 }
 
@@ -139,9 +184,13 @@ pub fn init(project_root: Option<&Path>) -> Result<Option<PathBuf>> {
     let loaded = project_config::load_from_path_or_cwd(project_root)?;
     if let Some((path, cfg)) = loaded {
         let root_dir = path.parent().map(|p| p.to_path_buf());
-        let mut root_lock = LOADED_ROOT.write().unwrap();
-        *root_lock = root_dir;
-        drop(root_lock);
+        #[cfg(test)]
+        LOADED_ROOT.with(|cell| *cell.borrow_mut() = root_dir);
+        #[cfg(not(test))]
+        {
+            let mut root_lock = LOADED_ROOT.write().unwrap();
+            *root_lock = root_dir;
+        }
 
         let mut svcs = Vec::new();
         for (alias, s_cfg) in cfg.services {
@@ -164,14 +213,19 @@ pub fn init(project_root: Option<&Path>) -> Result<Option<PathBuf>> {
                 runner: s_cfg.runner,
                 root,
                 custom_command: s_cfg.command,
+                health_path_override: s_cfg.health_path,
             });
         }
         set_services(svcs);
         Ok(Some(path))
     } else {
-        let mut root_lock = LOADED_ROOT.write().unwrap();
-        *root_lock = None;
-        drop(root_lock);
+        #[cfg(test)]
+        LOADED_ROOT.with(|cell| *cell.borrow_mut() = None);
+        #[cfg(not(test))]
+        {
+            let mut root_lock = LOADED_ROOT.write().unwrap();
+            *root_lock = None;
+        }
         set_services(hardcoded_services());
         Ok(None)
     }
@@ -289,7 +343,16 @@ impl Service {
     }
 
     /// Health endpoint path, or `None` when only a TCP check makes sense.
-    pub fn health_path(&self) -> Option<&'static str> {
+    ///
+    /// A `health_path` set in `tg.toml` always wins over the runner default,
+    /// so non-Spring services (FastAPI agents on `/health/live`, …) are
+    /// probed where they really serve instead of faking an
+    /// `/actuator/health` alias. An explicit empty string forces the
+    /// TCP-only check.
+    pub fn health_path(&self) -> Option<&str> {
+        if let Some(o) = self.health_path_override.as_deref() {
+            return if o.is_empty() { None } else { Some(o) };
+        }
         match self.runner {
             Runner::Maven => Some("/actuator/health"),
             // Neither the Angular dev server nor Storybook has an actuator; an open
@@ -469,6 +532,20 @@ mod tests {
     }
 
     #[test]
+    fn health_path_override_wins_over_runner_default() {
+        reset_services();
+        let mut agentes = resolve("pos").unwrap();
+        // Default de Spring sin override.
+        assert_eq!(agentes.health_path(), Some("/actuator/health"));
+        // El agente FastAPI declara su propio endpoint.
+        agentes.health_path_override = Some("/health/live".into());
+        assert_eq!(agentes.health_path(), Some("/health/live"));
+        // Cadena vacía = solo TCP, sin HTTP.
+        agentes.health_path_override = Some(String::new());
+        assert!(agentes.health_path().is_none());
+    }
+
+    #[test]
     fn init_with_toml_sets_dynamic_services() {
         let tmp = std::env::temp_dir().join(format!("tg-services-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -486,6 +563,15 @@ port = 9090
 runner = "maven"
 core = true
 gate = false
+
+[services.agentes]
+dir = "svc-agentes"
+port = 8090
+runner = "maven"
+command = ".venv\\Scripts\\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8090"
+core = true
+gate = false
+health_path = "/health/live"
 "#,
         )
         .unwrap();
@@ -493,10 +579,20 @@ gate = false
         let loaded_path = init(Some(&toml_file)).unwrap();
         assert_eq!(loaded_path, Some(toml_file));
 
-        assert_eq!(all().len(), 1);
+        assert_eq!(all().len(), 2);
         assert_eq!(all()[0].alias, "custom_api");
         assert_eq!(all()[0].port, Some(9090));
         assert!(all()[0].core);
+        // Sin override se mantiene el default de Spring.
+        assert_eq!(all()[0].health_path(), Some("/actuator/health"));
+
+        let agentes = resolve("agentes").unwrap();
+        assert_eq!(agentes.dir, "svc-agentes");
+        assert_eq!(
+            agentes.health_path(),
+            Some("/health/live"),
+            "el agente debe sondar /health/live, no /actuator/health"
+        );
 
         reset_services();
         let _ = std::fs::remove_dir_all(&tmp);

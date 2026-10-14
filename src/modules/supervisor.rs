@@ -284,26 +284,47 @@ impl Supervisor {
         std::thread::spawn(move || {
             let mut buf = BufReader::new(reader);
             let mut line: Vec<u8> = Vec::with_capacity(256);
+            let mut batch: Vec<String> = Vec::with_capacity(32);
             loop {
                 line.clear();
-                match buf.read_until(b'\n', &mut line) {
-                    Ok(0) => break, // EOF
-                    Ok(_) => {}
-                    Err(_) => break,
+                let n = match buf.read_until(b'\n', &mut line) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if n == 0 {
+                    // Flush remaining lines upon EOF/error
+                    if !batch.is_empty() {
+                        let mut guard = states.lock().expect("supervisor");
+                        if let Some(st) = guard.get_mut(index) {
+                            for t in batch.drain(..) {
+                                st.push_log(t);
+                            }
+                        }
+                    }
+                    break;
                 }
                 // Trim the newline; CR is dropped by the stripper anyway.
                 while matches!(line.last(), Some(b'\n') | Some(b'\r')) {
                     line.pop();
                 }
                 let text = crate::modules::ansi::decode_line(&line);
-                if text.trim().is_empty() {
-                    continue;
+                if !text.trim().is_empty() {
+                    batch.push(text);
                 }
-                let mut guard = states.lock().expect("supervisor");
-                let Some(st) = guard.get_mut(index) else {
-                    break;
-                };
-                st.push_log(text);
+
+                // High-performance batching:
+                // Flush when 32 lines accumulate OR the reader buffer has no more
+                // bytes immediately available in memory. This eliminates thread lock
+                // contention with the TUI thread while keeping zero latency on interactive logs.
+                if batch.len() >= 32 || (buf.buffer().is_empty() && !batch.is_empty()) {
+                    let mut guard = states.lock().expect("supervisor");
+                    let Some(st) = guard.get_mut(index) else {
+                        break;
+                    };
+                    for t in batch.drain(..) {
+                        st.push_log(t);
+                    }
+                }
             }
             flag.store(false, Ordering::Relaxed);
         });

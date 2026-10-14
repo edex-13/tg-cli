@@ -1,8 +1,17 @@
 use crate::cli::Cli;
 use crate::config::split_command;
 use anyhow::{bail, Result};
-use clap::{CommandFactory, Parser};
+use clap::{Command, CommandFactory, Parser};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+/// The full clap command tree is static, but `complete()` runs on every keystroke
+/// while typing in the dashboard. Building it from `Cli::command()` each time is
+/// wasteful; cache it once and cheaply clone it for every lookup.
+fn root_command() -> Command {
+    static CACHE: OnceLock<Command> = OnceLock::new();
+    CACHE.get_or_init(Cli::command).clone()
+}
 
 /// Commands that can run inside the control centre. `up` is excluded because it
 /// would create a second supervisor and a second dashboard inside the first one.
@@ -190,7 +199,7 @@ fn command_path(tokens: &[String]) -> Vec<String> {
 }
 
 fn command_for_path(path: &[String]) -> clap::Command {
-    let mut command = Cli::command();
+    let mut command = root_command();
     for segment in path {
         let Some(next) = command
             .get_subcommands()
@@ -265,7 +274,7 @@ fn positional_completions(path: &[String], prefix: &str) -> Vec<Completion> {
 
 fn option_completions(command: &clap::Command, prefix: &str) -> Vec<Completion> {
     let mut options = BTreeSet::new();
-    let root = Cli::command();
+    let root = root_command();
     for source in [&root, command] {
         for argument in source.get_arguments() {
             if let Some(long) = argument.get_long() {

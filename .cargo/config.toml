@@ -1,0 +1,6 @@
+﻿[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "-L", "C:/tools/mingw64/lib/gcc/x86_64-w64-mingw32/16.1.0",
+    "-L", "C:/tools/mingw64/x86_64-w64-mingw32/lib",
+    "-L", "C:/tools/mingw64/lib"
+]

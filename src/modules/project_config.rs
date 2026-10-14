@@ -40,6 +40,13 @@ pub struct ServiceConfig {
     /// Custom command line (e.g. `ng serve --host ...` or `npm run dev`).
     #[serde(default)]
     pub command: Option<String>,
+
+    /// Health endpoint path probed by `tg up` (e.g. `/actuator/health` for
+    /// Spring Boot, `/health/live` for FastAPI agents). When omitted the
+    /// default for the runner applies; use an empty string to force a
+    /// TCP-only check with no HTTP request.
+    #[serde(default)]
+    pub health_path: Option<String>,
 }
 
 impl Default for ServiceConfig {
@@ -52,6 +59,7 @@ impl Default for ServiceConfig {
             gate: false,
             env: IndexMap::new(),
             command: None,
+            health_path: None,
         }
     }
 }
@@ -239,6 +247,22 @@ port = 8080
         assert!(!svc.core);
         assert!(!svc.gate);
         assert!(svc.env.is_empty());
+        assert!(svc.health_path.is_none());
+    }
+
+    #[test]
+    fn parses_health_path_override() {
+        let toml_str = r#"
+[services.agentes]
+dir = "svc-agentes"
+port = 8090
+runner = "maven"
+command = ".venv\\Scripts\\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8090"
+health_path = "/health/live"
+"#;
+        let cfg: ProjectConfig = toml::from_str(toml_str).unwrap();
+        let svc = &cfg.services["agentes"];
+        assert_eq!(svc.health_path.as_deref(), Some("/health/live"));
     }
 
     #[test]
@@ -257,6 +281,7 @@ port = 8080
                 core: true,
                 gate: true,
                 command: None,
+                health_path: None,
                 env: IndexMap::new(),
             },
         );
