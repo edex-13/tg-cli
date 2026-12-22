@@ -26,8 +26,12 @@ pub fn listeners() -> HashMap<u16, u32> {
         if cols.len() < 5 {
             continue;
         }
-        let Some(port) = port_of(cols[1]) else { continue };
-        let Ok(pid) = cols[cols.len() - 1].parse::<u32>() else { continue };
+        let Some(port) = port_of(cols[1]) else {
+            continue;
+        };
+        let Ok(pid) = cols[cols.len() - 1].parse::<u32>() else {
+            continue;
+        };
         // Keep the first owner seen; a port bound on several interfaces repeats.
         map.entry(port).or_insert(pid);
     }
@@ -42,7 +46,9 @@ fn port_of(addr: &str) -> Option<u16> {
 /// pid → image name, in one `tasklist` call.
 pub fn process_names() -> HashMap<u32, String> {
     let mut map = HashMap::new();
-    let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output();
+    let out = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output();
     let Ok(out) = out else { return map };
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
@@ -87,7 +93,12 @@ pub fn free(ports: &[u16], dry_run: bool) -> Vec<Freed> {
             .cloned()
             .unwrap_or_else(|| format!("PID {}", pid));
         if dry_run {
-            out.push(Freed { port: *port, pid: *pid, process, ok: true });
+            out.push(Freed {
+                port: *port,
+                pid: *pid,
+                process,
+                ok: true,
+            });
             continue;
         }
         let killed = Command::new("taskkill")
@@ -95,7 +106,12 @@ pub fn free(ports: &[u16], dry_run: bool) -> Vec<Freed> {
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
-        out.push(Freed { port: *port, pid: *pid, process, ok: killed });
+        out.push(Freed {
+            port: *port,
+            pid: *pid,
+            process,
+            ok: killed,
+        });
     }
 
     if !dry_run {

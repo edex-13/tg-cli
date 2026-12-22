@@ -4,9 +4,10 @@
 //! for product-level service configurations.
 
 use crate::modules::services::Runner;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +65,7 @@ impl Default for ServiceConfig {
     }
 }
 
-use crate::config::RepoKind;
+use crate::config::{Config, ProjectProfile, RepoKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitConfig {
@@ -113,6 +114,166 @@ pub struct ProjectConfig {
     pub repos: IndexMap<String, RepoConfig>,
 }
 
+pub struct WorkspaceProject {
+    pub name: String,
+    pub manifest: PathBuf,
+}
+
+pub fn same_manifest(left: &Path, right: &Path) -> bool {
+    left == right
+        || match (left.canonicalize(), right.canonicalize()) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+}
+
+pub fn storage_key(project_path: &Path) -> String {
+    let canonical = project_path
+        .canonicalize()
+        .unwrap_or_else(|_| project_path.to_path_buf());
+    let path = canonical.to_string_lossy();
+    let id = path.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("project-{id:016x}")
+}
+
+pub fn registered_profile<'config>(
+    config: &'config Config,
+    manifest: &Path,
+) -> Option<(&'config str, &'config ProjectProfile)> {
+    config
+        .projects
+        .iter()
+        .find(|(_, profile)| same_manifest(&profile.manifest, manifest))
+        .map(|(name, profile)| (name.as_str(), profile))
+}
+
+pub fn project_name(manifest: &Path, project: &ProjectConfig) -> String {
+    project
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            manifest
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+        })
+        .unwrap_or("proyecto")
+        .to_owned()
+}
+
+pub fn known_projects(config: &Config, cwd: &Path) -> Vec<WorkspaceProject> {
+    let mut projects = workspace_projects(cwd, &[&config.backend_root, &config.frontend_root]);
+    for (name, profile) in &config.projects {
+        projects.retain(|project| !same_manifest(&project.manifest, &profile.manifest));
+        projects.push(WorkspaceProject {
+            name: name.clone(),
+            manifest: profile.manifest.clone(),
+        });
+    }
+    projects.sort_by_key(|project| project.name.to_ascii_lowercase());
+    projects
+}
+
+pub fn resolve_manifest(config: &Config, input: &Path, cwd: &Path) -> Result<PathBuf> {
+    let requested_name = input.to_string_lossy();
+    if let Some((_, profile)) = config
+        .projects
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&requested_name))
+    {
+        let (manifest, _) = load_from_path_or_cwd(Some(&profile.manifest))?
+            .context("no encontré el proyecto registrado")?;
+        return Ok(manifest);
+    }
+    if !input.exists()
+        && input.components().count() == 1
+        && !input
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        let projects = known_projects(config, cwd);
+        return project_by_name(&projects, &input.to_string_lossy()).map(Path::to_path_buf);
+    }
+    let (manifest, _) = load_from_path_or_cwd(Some(input))?.context("no encontré el proyecto")?;
+    Ok(manifest)
+}
+
+/// Discover product manifests near the configured workspace and current directory.
+pub fn workspace_projects(cwd: &Path, roots: &[&Path]) -> Vec<WorkspaceProject> {
+    let roots = std::iter::once(cwd).chain(roots.iter().copied());
+    let mut manifests = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    for root in roots {
+        if let Some(manifest) = discover(root) {
+            manifests.insert(manifest);
+        }
+        directories.extend(
+            [Some(root), root.parent()]
+                .into_iter()
+                .flatten()
+                .filter(|path| path.parent().is_some()),
+        );
+    }
+    for directory in directories {
+        let Ok(children) = fs::read_dir(directory) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let manifest = child.path().join("tg.toml");
+            if manifest.is_file() {
+                manifests.insert(manifest);
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut projects: Vec<_> = manifests
+        .into_iter()
+        .filter_map(|manifest| {
+            if !seen.insert(fs::canonicalize(&manifest).ok()?) {
+                return None;
+            }
+            let config = load(&manifest).ok()?;
+            if config.services.is_empty() {
+                return None;
+            }
+            let directory_name = manifest.parent()?.file_name()?.to_string_lossy();
+            let name = config
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| directory_name.into_owned());
+            Some(WorkspaceProject { name, manifest })
+        })
+        .collect();
+    projects.sort_by_key(|project| project.name.to_ascii_lowercase());
+    projects
+}
+
+pub fn project_by_name<'project>(
+    projects: &'project [WorkspaceProject],
+    name: &str,
+) -> Result<&'project Path> {
+    let mut matches = projects.iter().filter(|project| {
+        project.name.eq_ignore_ascii_case(name)
+            || project
+                .manifest
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|directory| directory.eq_ignore_ascii_case(name))
+    });
+    let project = matches.next().with_context(|| {
+        format!("no encontré el proyecto {name}; indica la carpeta con --project")
+    })?;
+    if matches.next().is_some() {
+        bail!("hay varios proyectos llamados {name}; indica la carpeta con --project");
+    }
+    Ok(&project.manifest)
+}
+
 /// Walk up parent directories starting at `cwd` to find the nearest `tg.toml`.
 pub fn discover(cwd: &Path) -> Option<PathBuf> {
     let start = if cwd.is_file() {
@@ -158,9 +319,14 @@ pub fn load_from_cwd_with_path() -> Option<(PathBuf, ProjectConfig)> {
 }
 
 /// Load `tg.toml` from an explicit path or by discovering from cwd.
-pub fn load_from_path_or_cwd(override_path: Option<&Path>) -> Result<Option<(PathBuf, ProjectConfig)>> {
+pub fn load_from_path_or_cwd(
+    override_path: Option<&Path>,
+) -> Result<Option<(PathBuf, ProjectConfig)>> {
     let toml_path = match override_path {
         Some(p) => {
+            let absolute = std::path::absolute(p)
+                .with_context(|| format!("ruta no válida para --project: {}", p.display()))?;
+            let p = absolute.as_path();
             if p.is_file() {
                 p.to_path_buf()
             } else if p.is_dir() {
@@ -186,6 +352,50 @@ pub fn load_from_path_or_cwd(override_path: Option<&Path>) -> Result<Option<(Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_neighboring_products_by_name_and_directory() {
+        let workspace = tempfile::tempdir().unwrap();
+        let gastro = workspace.path().join("back");
+        let empresas = workspace.path().join("techgrow-empresas");
+        let repos_only = workspace.path().join("tools");
+        for directory in [&gastro, &empresas, &repos_only] {
+            fs::create_dir(directory).unwrap();
+        }
+        fs::write(
+            gastro.join("tg.toml"),
+            "name = 'gastro'\n[services.front]\nrunner = 'npm'\n",
+        )
+        .unwrap();
+        fs::write(
+            empresas.join("tg.toml"),
+            "name = 'empresas'\n[services.auth]\nrunner = 'maven'\n",
+        )
+        .unwrap();
+        fs::write(
+            repos_only.join("tg.toml"),
+            "name = 'tools'\n[repos.tools]\ndir = '.'\n",
+        )
+        .unwrap();
+
+        let projects = workspace_projects(&gastro, &[workspace.path(), &gastro]);
+        assert_eq!(
+            projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>(),
+            ["empresas", "gastro"]
+        );
+        assert_eq!(
+            project_by_name(&projects, "GASTRO").unwrap(),
+            gastro.join("tg.toml")
+        );
+        assert_eq!(
+            project_by_name(&projects, "techgrow-empresas").unwrap(),
+            empresas.join("tg.toml")
+        );
+        assert!(project_by_name(&projects, "tools").is_err());
+    }
 
     #[test]
     fn parses_full_tg_toml() {
@@ -319,10 +529,15 @@ health_path = "/health/live"
 
     #[test]
     fn discover_walks_up_parent_directories() {
-        let tmp_root = std::env::temp_dir().join(format!("tg-test-discover-{}", std::process::id()));
+        let tmp_root =
+            std::env::temp_dir().join(format!("tg-test-discover-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_root);
 
-        let deep_dir = tmp_root.join("apps").join("empresas").join("svc-pos").join("src");
+        let deep_dir = tmp_root
+            .join("apps")
+            .join("empresas")
+            .join("svc-pos")
+            .join("src");
         fs::create_dir_all(&deep_dir).unwrap();
 
         let tg_toml_path = tmp_root.join("apps").join("empresas").join("tg.toml");

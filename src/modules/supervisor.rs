@@ -10,9 +10,9 @@
 //!     JVM, so killing only the Maven wrapper would leave the app alive holding its
 //!     port — the classic "I stopped it but 8086 is still busy".
 
-use crate::modules::env_merge::EnvFile;
-use crate::modules::services::{Root, Service};
-use crate::modules::{health, ports};
+use crate::modules::env_file;
+use crate::modules::services::{Root, Runner, Service};
+use crate::modules::{health, parallel, ports};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -127,9 +127,6 @@ pub struct RunConfig {
     pub frontend_root: PathBuf,
     /// Per-service heap from `config.toml`.
     pub heap: indexmap::IndexMap<String, crate::config::HeapLimits>,
-    /// Set only when `--max-heap` / `--min-heap` were passed: an explicit instruction
-    /// on the command line beats the per-service table.
-    pub heap_override: Option<crate::config::HeapLimits>,
     pub native_config: bool,
     pub ready_timeout: Duration,
     /// Configured command lines (see `config.rs`): the front's host, port and proxy
@@ -141,12 +138,8 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    /// Heap for one service: the command-line override if given, else its own entry,
-    /// else `default`, else the built-in.
+    /// Initial limits after CLI overrides: service entry, default, then built-in.
     pub fn heap_for(&self, alias: &str) -> crate::config::HeapLimits {
-        if let Some(o) = self.heap_override {
-            return o;
-        }
         self.heap
             .get(alias)
             .or_else(|| self.heap.get("default"))
@@ -161,6 +154,8 @@ pub struct Supervisor {
     /// Shared so the dashboard can change a service's heap without rebuilding the
     /// supervisor. New values are used by the next start/restart.
     heap: Arc<Mutex<indexmap::IndexMap<String, crate::config::HeapLimits>>>,
+    /// Values passed to each currently running JVM, separate from pending edits.
+    applied_heap: Mutex<indexmap::IndexMap<String, crate::config::HeapLimits>>,
 }
 
 impl Supervisor {
@@ -169,6 +164,7 @@ impl Supervisor {
         Self {
             states: Arc::new(Mutex::new(states)),
             heap: Arc::new(Mutex::new(cfg.heap.clone())),
+            applied_heap: Mutex::new(indexmap::IndexMap::new()),
             cfg,
         }
     }
@@ -204,6 +200,15 @@ impl Supervisor {
             return;
         }
 
+        let heap = self.heap_for(&svc.alias);
+        if let Err(error) = heap.validate() {
+            let mut states = self.states.lock().expect("supervisor");
+            if let Some(state) = states.get_mut(index) {
+                state.status = Status::Failed;
+                state.push_log(format!("!! memoria inválida: {}", error));
+            }
+            return;
+        }
         let (candidates, args) = command_for(&svc, &self.cfg);
         let candidates: Vec<&str> = candidates.iter().map(|s| s.as_str()).collect();
         let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -224,12 +229,7 @@ impl Supervisor {
         let spawned = Command::new(&prog_path)
             .args(&args)
             .current_dir(&dir)
-            .envs(env_for_with_heap(
-                &svc,
-                &dir,
-                &self.cfg,
-                self.heap_for(&svc.alias),
-            ))
+            .envs(env_for_with_heap(&svc, &dir, &self.cfg, heap))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
@@ -237,6 +237,12 @@ impl Supervisor {
 
         match spawned {
             Ok(mut child) => {
+                if svc.runner == Runner::Maven {
+                    self.applied_heap
+                        .lock()
+                        .expect("applied heap")
+                        .insert(svc.alias.clone(), heap);
+                }
                 let stdout = child.stdout.take();
                 let stderr = child.stderr.take();
                 let pumping = {
@@ -371,7 +377,11 @@ impl Supervisor {
             st.started_at = None;
             st.ready_after = None;
         }
-        let _ = alias;
+        drop(states);
+        self.applied_heap
+            .lock()
+            .expect("applied heap")
+            .shift_remove(&alias);
     }
 
     /// Tasks available for a service: the ones aimed at it plus the `*` ones.
@@ -516,8 +526,14 @@ impl Supervisor {
     /// `std::sync::Mutex` is not reentrant — locking twice deadlocks the draw loop and
     /// leaves a black screen.
     pub fn heap_of(&self, svc: &Service) -> Option<crate::config::HeapLimits> {
-        if svc.root == Root::Backend {
-            Some(self.heap_for(&svc.alias))
+        if svc.runner == Runner::Maven {
+            let applied = self
+                .applied_heap
+                .lock()
+                .expect("applied heap")
+                .get(&svc.alias)
+                .copied();
+            Some(applied.unwrap_or_else(|| self.heap_for(&svc.alias)))
         } else {
             None // Node services get no JVM flags
         }
@@ -525,9 +541,6 @@ impl Supervisor {
 
     /// Effective heap for one service, including changes made in the dashboard.
     pub fn heap_for(&self, alias: &str) -> crate::config::HeapLimits {
-        if let Some(override_limits) = self.cfg.heap_override {
-            return override_limits;
-        }
         let heap = self.heap.lock().expect("heap");
         heap.get(alias)
             .or_else(|| heap.get("default"))
@@ -541,6 +554,19 @@ impl Supervisor {
             .lock()
             .expect("heap")
             .insert(alias.to_string(), limits);
+    }
+
+    pub fn applied_heap_for(&self, alias: &str) -> Option<crate::config::HeapLimits> {
+        self.applied_heap
+            .lock()
+            .expect("applied heap")
+            .get(alias)
+            .copied()
+    }
+
+    pub fn heap_pending(&self, svc: &Service) -> bool {
+        self.applied_heap_for(&svc.alias)
+            .is_some_and(|active| active != self.heap_for(&svc.alias))
     }
 
     /// Working directory of a service, for opening it in the file manager.
@@ -694,38 +720,28 @@ impl Supervisor {
     /// Install the BOM into the local Maven repository. Returns whether it worked.
     /// Shared by every path that needs the BOM present.
     fn install_bom(&self, clean: bool) -> bool {
-        let bom = self.cfg.backend_root.join("bom");
+        let bom = crate::modules::maven::bom_directory(&self.cfg.backend_root);
         if !bom.exists() {
             self.log(0, format!("!! no hay carpeta bom en {}", bom.display()));
             return false;
         }
-        let cand = ["mvn.cmd", "mvn.bat", "mvn"];
-        let Some(mvn) = crate::modules::exe::resolve(&cand) else {
-            self.log(
-                0,
-                format!("!! {}", crate::modules::exe::missing_message(&cand)),
-            );
-            return false;
+        let mut command = match crate::modules::maven::install_command(&bom, clean) {
+            Ok(command) => command,
+            Err(error) => {
+                self.log(0, format!("!! {error:#}"));
+                return false;
+            }
         };
 
         self.log(
             0,
             format!(
-                "== BOM: mvn {}install (esto tarda)",
-                if clean { "clean " } else { "" }
+                "== BOM: mvn {}",
+                crate::modules::maven::install_arguments(clean).join(" ")
             ),
         );
         let started = Instant::now();
-        let mut cmd = Command::new(&mvn);
-        if clean {
-            cmd.arg("clean");
-        }
-        let out = cmd
-            .args(["install", "-Dmaven.test.skip=true", "-q"])
-            .current_dir(&bom)
-            .env("JAVA_TOOL_OPTIONS", "-Xmx1024m -Xms256m")
-            .envs(crate::modules::ansi::no_colour_env())
-            .output();
+        let out = command.envs(crate::modules::ansi::no_colour_env()).output();
 
         match out {
             Ok(o) if o.status.success() => {
@@ -781,7 +797,10 @@ impl Supervisor {
         let to_restart: Vec<usize> = if targets.is_empty() {
             running
         } else {
-            running.into_iter().filter(|i| targets.contains(i)).collect()
+            running
+                .into_iter()
+                .filter(|i| targets.contains(i))
+                .collect()
         };
 
         if !self.install_bom(clean) {
@@ -792,7 +811,7 @@ impl Supervisor {
             return;
         }
         // Stop first, then start through the ordered sequence: restarting one by one
-        // would let a dependent service come up before `config` and `auth` are ready.
+        // would let a dependent service come up before its configured gates are ready.
         for i in to_restart.iter().rev() {
             self.stop(*i);
         }
@@ -878,94 +897,90 @@ impl Supervisor {
         }
     }
 
-    /// Refresh health and reap exited children. Cheap enough to call on a timer.
+    /// Probe independently: one slow endpoint must not delay the entire dashboard.
     pub fn poll(&self) {
-        let snapshot: Vec<(usize, Service, Status, Option<u32>)> = {
-            let states = self.states.lock().expect("supervisor");
-            states
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (i, s.svc.clone(), s.status, s.child.as_ref().map(|c| c.id())))
-                .collect()
-        };
+        let indices: Vec<usize> = (0..self.len()).collect();
+        parallel::map(&indices, 8, |index| self.poll_service(*index));
+    }
 
-        for (i, svc, status, _pid) in snapshot {
-            // Did it die on its own?
-            let exited = {
-                let mut states = self.states.lock().expect("supervisor");
-                match states.get_mut(i).and_then(|s| s.child.as_mut()) {
-                    Some(child) => child
-                        .try_wait()
-                        .ok()
-                        .flatten()
-                        .map(|s| s.code().unwrap_or(-1)),
-                    None => None,
-                }
-            };
-            if let Some(code) = exited {
-                let mut states = self.states.lock().expect("supervisor");
-                if let Some(st) = states.get_mut(i) {
-                    if st.status != Status::Stopped {
-                        st.status = Status::Exited(code);
-                        st.push_log(format!("== el proceso terminó con código {}", code));
-                    }
-                    st.child = None;
-                }
-                continue;
-            }
-
-            if !status.is_running() {
-                continue;
-            }
-            let Some(port) = svc.port else { continue };
-            let up = health::probe_path(port, svc.health_path()) == health::Probe::Up;
+    fn poll_service(&self, index: usize) {
+        let (service, started_at) = {
             let mut states = self.states.lock().expect("supervisor");
-            let Some(st) = states.get_mut(i) else {
-                continue;
+            let Some(state) = states.get_mut(index) else {
+                return;
             };
-            match (up, st.status) {
-                (true, Status::Starting) => {
-                    st.status = Status::Up;
-                    st.ready_after = st.started_at.map(|t| t.elapsed());
-                    let secs = st.ready_after.map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                    st.push_log(format!("== listo en {:.1}s (puerto {})", secs, port));
+            let exit_code = state.child.as_mut().and_then(|child| {
+                child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .map(|status| status.code().unwrap_or(-1))
+            });
+            if let Some(code) = exit_code {
+                if state.status != Status::Stopped {
+                    state.status = Status::Exited(code);
+                    state.push_log(format!("== el proceso terminó con código {}", code));
                 }
-                (false, Status::Up) => {
-                    // Stopped answering; back to starting so the UI shows it is not ready.
-                    st.status = Status::Starting;
-                }
-                _ => {}
+                state.child = None;
+                self.applied_heap
+                    .lock()
+                    .expect("applied heap")
+                    .shift_remove(&state.svc.alias);
+                return;
             }
+            if !state.status.is_running() {
+                return;
+            }
+            (state.svc.clone(), state.started_at)
+        };
+        let Some(port) = service.port else { return };
+        let up = health::probe_path(port, service.health_path()) == health::Probe::Up;
+        let mut states = self.states.lock().expect("supervisor");
+        let Some(state) = states.get_mut(index) else {
+            return;
+        };
+        // A stop/restart during network I/O invalidates this result.
+        if state.started_at != started_at {
+            return;
+        }
+        match (up, state.status) {
+            (true, Status::Starting) => {
+                state.status = Status::Up;
+                state.ready_after = state.started_at.map(|started| started.elapsed());
+                let seconds = state
+                    .ready_after
+                    .map(|duration| duration.as_secs_f64())
+                    .unwrap_or(0.0);
+                state.push_log(format!("== listo en {:.1}s (puerto {})", seconds, port));
+            }
+            (false, Status::Up) => state.status = Status::Starting,
+            _ => {}
         }
     }
 
-    /// Start the given services **in declared order, waiting on the gates**.
-    ///
-    /// This is the single definition of "bring the stack up correctly": `config` and
-    /// `auth` must answer their health check before anything that configures and
-    /// authenticates against them starts. Every path that brings services up goes
-    /// through here — the first boot, restart-all, and the rebuild actions — so none of
-    /// them can drift into starting things in the wrong order.
+    /// Start independent frontend compilers first, then backend services in declared
+    /// order. A failed gate blocks its dependents rather than starting broken JVMs.
     pub fn start_sequence(&self, indices: &[usize]) {
-        // Sort by supervisor index: the states vector is built in declared startup
-        // order, so index order *is* startup order.
-        let mut ordered: Vec<usize> = indices.to_vec();
-        ordered.sort_unstable();
-        ordered.dedup();
-
-        let gates: Vec<usize> = {
+        let plan = {
             let states = self.states.lock().expect("supervisor");
-            ordered
-                .iter()
-                .copied()
-                .filter(|i| states.get(*i).map(|s| s.svc.gate).unwrap_or(false))
-                .collect()
+            let services: Vec<Service> = states.iter().map(|state| state.svc.clone()).collect();
+            startup_plan(&services, indices)
         };
-
-        for i in ordered {
-            self.start(i);
-            if gates.contains(&i) {
-                self.wait_ready(i);
+        for (position, &(index, gate)) in plan.iter().enumerate() {
+            self.start(index);
+            if gate && !self.wait_ready(index) {
+                let mut states = self.states.lock().expect("supervisor");
+                let dependency = states[index].svc.alias.clone();
+                for &(blocked_index, _) in &plan[position + 1..] {
+                    let state = &mut states[blocked_index];
+                    if !state.status.is_running() {
+                        state.status = Status::Failed;
+                        state.push_log(format!(
+                            "!! arranque bloqueado: {dependency} no está listo. Revisa sus logs y vuelve a iniciar los servicios."
+                        ));
+                    }
+                }
+                return;
             }
         }
     }
@@ -985,7 +1000,7 @@ impl Supervisor {
     pub fn wait_ready(&self, index: usize) -> bool {
         let deadline = Instant::now() + self.cfg.ready_timeout;
         loop {
-            self.poll();
+            self.poll_service(index);
             let st = {
                 let states = self.states.lock().expect("supervisor");
                 states.get(index).map(|s| s.status)
@@ -1004,6 +1019,26 @@ impl Supervisor {
             std::thread::sleep(Duration::from_millis(300));
         }
     }
+}
+
+pub(crate) fn startup_plan(services: &[Service], indices: &[usize]) -> Vec<(usize, bool)> {
+    let mut ordered = indices.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    ordered.retain(|index| *index < services.len());
+    // Only built-in frontend commands are independent. Custom commands and explicit
+    // gates retain the project's declared dependency order.
+    ordered.sort_by_key(|index| {
+        let service = &services[*index];
+        !(service.root == Root::Frontend
+            && matches!(service.runner, Runner::Npm | Runner::Storybook)
+            && service.custom_command.is_none()
+            && !service.gate)
+    });
+    ordered
+        .into_iter()
+        .map(|index| (index, services[index].gate))
+        .collect()
 }
 
 /// Program candidates + arguments for a service, applying the configured overrides.
@@ -1040,7 +1075,13 @@ pub fn build_command_for(svc: &Service, cfg: &RunConfig) -> (Vec<String>, Vec<St
         // No `clean`: `spring-boot:run` compiles anyway, and a full clean here is the
         // slow path nobody asked for.
         Runner::Maven => (
-            vec!["mvnw.cmd".into(), "mvnw.bat".into(), "mvn.cmd".into(), "mvn.bat".into(), "mvn".into()],
+            vec![
+                "mvnw.cmd".into(),
+                "mvnw.bat".into(),
+                "mvn.cmd".into(),
+                "mvn.bat".into(),
+                "mvn".into(),
+            ],
             vec!["-q".into(), "compile".into(), "-DskipTests".into()],
         ),
         Runner::Npm => split_configured(&cfg.front_build)
@@ -1144,31 +1185,43 @@ fn env_for_with_heap(
     // Ask the tooling not to colour its output in the first place.
     let mut vars: Vec<(String, String)> = crate::modules::ansi::no_colour_env();
 
-    if svc.root == Root::Backend {
-        vars.push((
-            "JAVA_TOOL_OPTIONS".to_string(),
-            format!(
-                "-Xmx{}m -Xms{}m -XX:+UseG1GC -XX:MaxGCPauseMillis=200",
-                heap.max_mb, heap.min_mb
-            ),
-        ));
-    }
-
     for candidate in [
         dir.join("env").join(".env"),
         dir.join("env").join(".env.example"),
     ] {
         if candidate.exists() {
-            if let Ok(file) = EnvFile::load(&candidate) {
+            if let Ok(file) = env_file::load(&candidate) {
                 let hostname = std::env::var("COMPUTERNAME")
                     .or_else(|_| std::env::var("HOSTNAME"))
                     .unwrap_or_else(|_| "local".to_string());
-                for (k, v) in file.as_map() {
+                for (k, v) in file {
                     vars.push((k, v.replace("${HOSTNAME}", &hostname)));
                 }
             }
             break;
         }
+    }
+
+    if svc.runner == Runner::Maven {
+        // HotSpot reads _JAVA_OPTIONS after flags fixed in the POM.
+        // JAVA_TOOL_OPTIONS is read before them and cannot enforce the limit.
+        let inherited_options = vars
+            .iter()
+            .rev()
+            .find(|(name, _)| name.eq_ignore_ascii_case("_JAVA_OPTIONS"))
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var("_JAVA_OPTIONS").ok())
+            .unwrap_or_default();
+        vars.retain(|(name, _)| !name.eq_ignore_ascii_case("_JAVA_OPTIONS"));
+        vars.push((
+            "_JAVA_OPTIONS".into(),
+            format!(
+                "{} -Xmx{}m -Xms{}m",
+                inherited_options, heap.max_mb, heap.min_mb
+            )
+            .trim()
+            .to_string(),
+        ));
     }
 
     if svc.alias == "tenant" {
@@ -1185,12 +1238,77 @@ mod tests {
     use super::*;
     use crate::modules::services;
 
+    #[test]
+    fn edited_heap_stays_pending_until_used_by_a_new_process() {
+        let service = services::resolve("pos").unwrap();
+        let mut configuration = cfg();
+        let original = crate::config::HeapLimits {
+            max_mb: 1024,
+            min_mb: 128,
+        };
+        configuration.heap.insert("pos".into(), original);
+        let supervisor = Supervisor::new(&[service.clone()], configuration);
+        supervisor
+            .applied_heap
+            .lock()
+            .unwrap()
+            .insert("pos".into(), original);
+        let edited = crate::config::HeapLimits {
+            max_mb: 256,
+            min_mb: 64,
+        };
+        supervisor.update_heap("pos", edited);
+        assert_eq!(supervisor.heap_for("pos"), edited);
+        assert_eq!(supervisor.heap_of(&service), Some(original));
+        assert!(supervisor.heap_pending(&service));
+        supervisor
+            .applied_heap
+            .lock()
+            .unwrap()
+            .insert("pos".into(), edited);
+        assert_eq!(supervisor.heap_of(&service), Some(edited));
+        assert!(!supervisor.heap_pending(&service));
+    }
+
+    #[test]
+    fn environment_file_cannot_override_managed_heap_and_keeps_other_jvm_options() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("tg-supervisor-{}-{timestamp}", std::process::id()));
+        std::fs::create_dir_all(directory.join("env")).unwrap();
+        std::fs::write(
+            directory.join("env/.env"),
+            "_JAVA_OPTIONS=\"-Dprobe=true -Xmx2g -Xms512m\"\n",
+        )
+        .unwrap();
+        let variables = env_for_with_heap(
+            &services::resolve("pos").unwrap(),
+            &directory,
+            &cfg(),
+            crate::config::HeapLimits {
+                max_mb: 256,
+                min_mb: 64,
+            },
+        );
+        let options: Vec<_> = variables
+            .iter()
+            .filter(|(name, _)| name == "_JAVA_OPTIONS")
+            .collect();
+        assert_eq!(options.len(), 1);
+        assert!(options[0].1.contains("-Dprobe=true"));
+        assert!(options[0].1.ends_with("-Xmx256m -Xms64m"));
+        assert!(directory.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     fn cfg() -> RunConfig {
         RunConfig {
             backend_root: PathBuf::from(r"C:\back"),
             frontend_root: PathBuf::from(r"C:\front"),
             heap: crate::config::Config::default().heap,
-            heap_override: None,
             native_config: false,
             ready_timeout: Duration::from_secs(1),
             front_serve: "ng serve --host techgrow.techgrowgastro.com --port 4200".into(),
@@ -1221,7 +1339,7 @@ mod tests {
         );
         assert!(back
             .iter()
-            .any(|(k, v)| k == "JAVA_TOOL_OPTIONS" && v.contains("-Xmx512m")));
+            .any(|(k, v)| k == "_JAVA_OPTIONS" && v.contains("-Xmx512m")));
 
         let front = env_for(
             &services::resolve("front").unwrap(),
@@ -1229,7 +1347,7 @@ mod tests {
             &cfg(),
         );
         assert!(
-            !front.iter().any(|(k, _)| k == "JAVA_TOOL_OPTIONS"),
+            !front.iter().any(|(k, _)| k == "_JAVA_OPTIONS"),
             "el front es Node, no debe recibir flags de JVM"
         );
     }
@@ -1278,28 +1396,234 @@ mod tests {
         );
     }
 
-    /// The order contract: `start_sequence` must always walk the declared startup
-    /// order, whatever order the caller hands the indices in, and must wait on the
-    /// gates. This is what every rebuild path relies on.
     #[test]
-    fn start_sequence_normalises_to_declared_order() {
+    fn startup_overlaps_frontend_and_preserves_backend_dependency_order() {
+        let all = services::all();
+        let scrambled: Vec<usize> = (0..all.len()).rev().chain(std::iter::once(5)).collect();
+        let plan = startup_plan(&all, &scrambled);
+        let names: Vec<&str> = plan
+            .iter()
+            .map(|(index, _)| all[*index].alias.as_str())
+            .collect();
+        assert_eq!(&names[..4], ["front", "storybook", "config", "auth"]);
+        let gates: Vec<&str> = plan
+            .iter()
+            .filter(|(_, gate)| *gate)
+            .map(|(index, _)| all[*index].alias.as_str())
+            .collect();
+        assert_eq!(gates, ["config"]);
+        let backends: Vec<usize> = plan
+            .iter()
+            .filter(|(index, _)| all[*index].runner == Runner::Maven)
+            .map(|(index, _)| *index)
+            .collect();
+        assert!(backends.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(plan.len(), all.len());
+    }
+
+    #[test]
+    #[ignore = "Measures real child-process scheduling with isolated Node HTTP fixtures"]
+    fn measure_startup_overlap() {
+        struct RunningFixture(Supervisor);
+        impl Drop for RunningFixture {
+            fn drop(&mut self) {
+                for state in self.0.states.lock().unwrap().iter_mut() {
+                    if let Some(mut child) = state.child.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("tg-startup-measure-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("server.cjs"), r#"
+const http = require('node:http');
+const fs = require('node:fs');
+const [alias, port, delay] = process.argv.slice(2);
+fs.appendFileSync('events.jsonl', JSON.stringify({alias, event:'start', at:Date.now()})+'\n');
+setTimeout(() => http.createServer((request, response) => response.end('ok')).listen(Number(port), '127.0.0.1', () => {
+  fs.appendFileSync('events.jsonl', JSON.stringify({alias, event:'ready', at:Date.now()})+'\n');
+}), Number(delay));
+"#).unwrap();
+        let mut durations = Vec::new();
+        for overlapping in [false, true] {
+            let reservations: Vec<_> = (0..4)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                .collect();
+            let mut fixture_services = Vec::new();
+            let mut configuration = cfg();
+            configuration.backend_root = directory.clone();
+            configuration.frontend_root = directory.clone();
+            configuration.ready_timeout = Duration::from_secs(10);
+            for (index, (alias, delay)) in [
+                ("config", 600),
+                ("auth", 1500),
+                ("pos", 400),
+                ("front", 1500),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut service = services::resolve(alias).unwrap();
+                // Baseline reproduces the previous auth barrier and late frontend.
+                if *alias == "auth" && !overlapping {
+                    service.gate = true;
+                }
+                service.dir = ".".into();
+                service.port = Some(reservations[index].local_addr().unwrap().port());
+                let command = format!("node server.cjs {alias} {} {delay}", service.port.unwrap());
+                if *alias == "front" {
+                    configuration.front_serve = command;
+                } else {
+                    service.custom_command = Some(command);
+                }
+                fixture_services.push(service);
+            }
+            std::fs::write(directory.join("events.jsonl"), "").unwrap();
+            let running = RunningFixture(Supervisor::new(&fixture_services, configuration));
+            drop(reservations);
+            let started = Instant::now();
+            if overlapping {
+                running.0.start_sequence(&[0, 1, 2, 3]);
+            } else {
+                for (index, service) in fixture_services.iter().enumerate() {
+                    running.0.start(index);
+                    if service.gate {
+                        assert!(running.0.wait_ready(index));
+                    }
+                }
+            }
+            for index in 0..4 {
+                assert!(running.0.wait_ready(index));
+            }
+            durations.push(started.elapsed());
+            let events: Vec<serde_json::Value> =
+                std::fs::read_to_string(directory.join("events.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            let timestamp = |alias: &str, event: &str| {
+                events
+                    .iter()
+                    .find(|entry| entry["alias"] == alias && entry["event"] == event)
+                    .unwrap()["at"]
+                    .as_u64()
+                    .unwrap()
+            };
+            assert!(timestamp("auth", "start") >= timestamp("config", "ready"));
+            assert!(timestamp("pos", "start") >= timestamp("config", "ready"));
+            if overlapping {
+                assert!(timestamp("pos", "start") < timestamp("auth", "ready"));
+                assert!(timestamp("front", "start") < timestamp("config", "ready"));
+            } else {
+                assert!(timestamp("pos", "start") >= timestamp("auth", "ready"));
+            }
+        }
+        println!(
+            "Isolated scheduling: sequential {:.2}s; overlapping {:.2}s",
+            durations[0].as_secs_f64(),
+            durations[1].as_secs_f64()
+        );
+        assert!(durations[1] < durations[0]);
+        assert!(directory.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn custom_frontend_and_explicit_gates_keep_their_declared_order() {
+        let mut all = services::all();
+        for service in &mut all {
+            if service.alias == "front" {
+                service.custom_command = Some("npm run custom".into());
+            }
+            if service.alias == "storybook" {
+                service.gate = true;
+            }
+        }
+        let indices: Vec<usize> = (0..all.len()).collect();
+        assert_eq!(
+            startup_plan(&all, &indices)
+                .iter()
+                .map(|entry| entry.0)
+                .collect::<Vec<_>>(),
+            indices
+        );
+        assert!(startup_plan(&all, &[usize::MAX]).is_empty());
+    }
+
+    #[test]
+    fn failed_gate_blocks_backends_but_not_independent_frontend() {
         let all = services::all();
         let sup = Supervisor::new(&all, cfg());
-
-        // Hand them in backwards, plus a duplicate.
-        let scrambled: Vec<usize> = (0..all.len()).rev().chain(std::iter::once(5)).collect();
-        // `start` fails fast here (the temp dir has no service directories), so the
-        // sequence returns immediately — what matters is the order it attempted.
+        let scrambled: Vec<usize> = (0..all.len()).rev().collect();
         sup.start_sequence(&scrambled);
-
         let states = sup.states.lock().unwrap();
-        // Every service was visited exactly once…
-        assert!(states.iter().all(|s| s.status == Status::Failed));
-        // …and the gates are the first two, so a correct sequence must have reached
-        // them before anything else.
-        assert!(all[0].gate && all[1].gate);
-        assert_eq!(all[0].alias, "config");
-        assert_eq!(all[1].alias, "auth");
+        assert!(states.iter().all(|state| state.status == Status::Failed));
+        assert!(states[1]
+            .logs
+            .iter()
+            .any(|line| line.contains("arranque bloqueado: config")));
+        let front = states
+            .iter()
+            .find(|state| state.svc.alias == "front")
+            .unwrap();
+        assert!(front
+            .logs
+            .iter()
+            .any(|line| line.contains("directorio no encontrado")));
+    }
+
+    #[test]
+    fn auth_failure_does_not_block_other_backends() {
+        let services = [
+            services::resolve("auth").unwrap(),
+            services::resolve("pos").unwrap(),
+        ];
+        let supervisor = Supervisor::new(&services, cfg());
+        supervisor.start_sequence(&[0, 1]);
+        let states = supervisor.states.lock().unwrap();
+        assert_eq!(states[0].status, Status::Failed);
+        assert_eq!(states[1].status, Status::Failed);
+        assert!(states[1]
+            .logs
+            .iter()
+            .any(|line| line.contains("directorio no encontrado")));
+        assert!(!states[1]
+            .logs
+            .iter()
+            .any(|line| line.contains("arranque bloqueado")));
+    }
+
+    #[test]
+    fn waiting_on_gate_does_not_probe_unrelated_services() {
+        use std::io::Write;
+        let gate_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unrelated_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        unrelated_listener.set_nonblocking(true).unwrap();
+        let mut gate = services::resolve("config").unwrap();
+        gate.port = Some(gate_listener.local_addr().unwrap().port());
+        let mut unrelated = services::resolve("pos").unwrap();
+        unrelated.port = Some(unrelated_listener.local_addr().unwrap().port());
+        let sup = Supervisor::new(&[gate, unrelated], cfg());
+        for state in sup.states.lock().unwrap().iter_mut() {
+            state.status = Status::Starting;
+        }
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = gate_listener.accept().unwrap();
+            let mut request = [0; 1024];
+            connection.read(&mut request).unwrap();
+            connection.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        });
+        assert!(sup.wait_ready(0));
+        server.join().unwrap();
+        assert_eq!(
+            unrelated_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

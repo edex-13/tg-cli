@@ -5,27 +5,13 @@ use colored::*;
 use std::path::Path;
 use std::process::Command;
 
-/// Operations explicitly blocked by policy. `commit` must be done by the developer
-/// directly so messages, author identity and signing stay under their control.
-const BLOCKED_OPS: &[&str] = &["commit"];
-
 /// Operations allowed by the wrapper. Anything else is rejected to keep the surface tight.
 pub const ALLOWED_OPS: &[&str] = &[
-    "status", "pull", "fetch", "push", "stash", "checkout", "switch", "branch", "log", "diff",
-    "merge",
+    "status", "add", "commit", "pull", "fetch", "push", "stash", "checkout", "switch", "branch",
+    "log", "diff", "merge",
 ];
 
-pub fn is_blocked(op: &str) -> bool {
-    BLOCKED_OPS.iter().any(|b| b.eq_ignore_ascii_case(op))
-}
-
 pub fn validate_op(op: &str) -> Result<()> {
-    if is_blocked(op) {
-        return Err(anyhow!(
-            "`git {}` está bloqueado a propósito por tg — ejecútalo directamente desde tu shell.",
-            op
-        ));
-    }
     if !ALLOWED_OPS.iter().any(|a| a.eq_ignore_ascii_case(op)) {
         return Err(anyhow!(
             "Operación `{}` no soportada por el wrapper. Permitidas: {}",
@@ -93,6 +79,8 @@ pub fn run_on_repos_parallel(
             .collect();
     }
 
+    let progress =
+        crate::ui::progress::Progress::new(format!("Git · {} repositorios", repos.len()));
     let results = parallel_map(repos, NETWORK_CONCURRENCY, |r| {
         if !r.path.exists() {
             return (
@@ -116,6 +104,7 @@ pub fn run_on_repos_parallel(
         (r.name.clone(), cap.ok(), msg)
     });
 
+    drop(progress);
     let mut outcomes = Vec::with_capacity(results.len());
     for (name, ok, msg) in results {
         print::section(&format!("[{}] git {}", name.clone().bold(), args.join(" ")));
@@ -172,7 +161,7 @@ pub fn build_args<'a>(op: &'a str, extra: &'a [String]) -> Vec<&'a str> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Captured (non-streaming) git — used by status / sync / pr / park
+// Captured (non-streaming) git — used by status / sync / pr
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct Capture {
@@ -255,6 +244,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Keep repositories on the same branch together, with integration branches last.
+    pub fn compare_by_branch(&self, other: &Self, dev_branch: &str) -> std::cmp::Ordering {
+        let is_base_branch =
+            |branch: &str| matches!(branch, "dev" | "main") || branch == dev_branch;
+        is_base_branch(&self.branch)
+            .cmp(&is_base_branch(&other.branch))
+            .then_with(|| self.branch.cmp(&other.branch))
+            .then_with(|| self.repo.cmp(&other.repo))
+    }
+
     pub fn dirty(&self) -> bool {
         self.staged + self.unstaged + self.untracked + self.conflicted > 0
     }
@@ -371,38 +370,6 @@ pub fn merge_in_progress(cwd: &Path) -> bool {
     git_dir.join("MERGE_HEAD").exists()
         || git_dir.join("rebase-merge").exists()
         || git_dir.join("rebase-apply").exists()
-}
-
-/// Commits on HEAD that the integration branch does not have yet — i.e. work that is
-/// committed but not merged. Measured against `<remote>/<branch>` when that ref is
-/// present (it reflects what the server actually has), otherwise the local branch.
-/// Uses whatever was last fetched, so it stays fast and works offline.
-pub fn commits_not_merged(cwd: &Path, remote: &str, branch: &str) -> usize {
-    let base = {
-        let tracking = format!("{}/{}", remote, branch);
-        if rev_exists(cwd, &tracking) {
-            tracking
-        } else if rev_exists(cwd, branch) {
-            branch.to_string()
-        } else {
-            return 0;
-        }
-    };
-    count_commits(cwd, &format!("{}..HEAD", base))
-}
-
-/// `commits_not_merged` for every repo at once. Purely local, but on Windows each
-/// git spawn costs tens of milliseconds, so 15 sequential calls are noticeable.
-pub fn commits_not_merged_many(
-    repos: &[&RepoEntry],
-    remote: &str,
-    branch: &str,
-) -> std::collections::HashMap<String, usize> {
-    parallel_map(repos, local_concurrency(), |r| {
-        (r.name.clone(), commits_not_merged(&r.path, remote, branch))
-    })
-    .into_iter()
-    .collect()
 }
 
 pub fn count_commits(cwd: &Path, range: &str) -> usize {
@@ -566,7 +533,7 @@ pub fn integrate(cwd: &Path, source_ref: &str, rebase: bool) -> Integration {
     }
 }
 
-// ── stash (used by park and sync) ────────────────────────────────────────────
+// ── stash (used by sync) ────────────────────────────────────────────
 
 /// Stash tracked + untracked changes and return the stash commit sha.
 /// The sha is what makes a stash durable: stack indices shift, commit ids do not.
@@ -586,16 +553,6 @@ pub fn stash_push(cwd: &Path, message: &str) -> Result<Option<String>> {
         return Err(anyhow!("no pude leer el stash recién creado"));
     }
     Ok(Some(sha.stdout.trim().to_string()))
-}
-
-/// Pin a stash commit under `refs/<name>` so `git gc` can never reclaim it, even if
-/// the stash stack is cleared by another tool or by the developer.
-pub fn pin_ref(cwd: &Path, ref_name: &str, sha: &str) -> bool {
-    capture_quiet(cwd, &["update-ref", ref_name, sha]).ok()
-}
-
-pub fn delete_ref(cwd: &Path, ref_name: &str) -> bool {
-    capture_quiet(cwd, &["update-ref", "-d", ref_name]).ok()
 }
 
 pub enum StashApply {
@@ -638,6 +595,154 @@ pub fn stash_drop_by_sha(cwd: &Path, sha: &str) -> bool {
     false
 }
 
-pub fn checkout(cwd: &Path, branch: &str) -> Capture {
-    capture_quiet(cwd, &["checkout", branch])
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RepoKind;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn branch_order_groups_work_before_dev_and_main() {
+        let mut snapshots: Vec<Snapshot> = [
+            ("main", "main-service"),
+            ("dev", "dev-service"),
+            ("feature/billing", "zulu"),
+            ("feature/auth", "auth"),
+            ("feature/billing", "alpha"),
+            ("release", "release-service"),
+        ]
+        .into_iter()
+        .map(|(branch, repo)| Snapshot {
+            branch: branch.into(),
+            repo: repo.into(),
+            ..Default::default()
+        })
+        .collect();
+        snapshots.sort_by(|left, right| left.compare_by_branch(right, "dev"));
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot.repo.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "auth",
+                "alpha",
+                "zulu",
+                "release-service",
+                "dev-service",
+                "main-service"
+            ]
+        );
+        snapshots.sort_by(|left, right| left.compare_by_branch(right, "release"));
+        assert_eq!(snapshots.last().unwrap().repo, "release-service");
+    }
+
+    struct TestWorkspace(PathBuf);
+
+    impl TestWorkspace {
+        fn new() -> Self {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory =
+                std::env::temp_dir().join(format!("tg-git-{}-{timestamp}", std::process::id()));
+            fs::create_dir_all(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn repository(&self, name: &str, branch: &str) -> RepoEntry {
+            let repository = RepoEntry {
+                name: name.into(),
+                path: self.0.join(name),
+                kind: RepoKind::Backend,
+            };
+            fs::create_dir(&repository.path).unwrap();
+            for arguments in [
+                vec!["init", "--template=", "-b", branch],
+                vec!["config", "user.name", "TG Test"],
+                vec!["config", "user.email", "test@example.invalid"],
+                vec!["config", "commit.gpgsign", "false"],
+            ] {
+                let result = capture(&repository.path, &arguments).unwrap();
+                assert!(result.ok(), "{}", result.stderr);
+            }
+            repository
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            // Only remove the unique temporary directory created by this fixture.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn add_and_commit_work_across_repositories_and_respect_dry_run() {
+        let workspace = TestWorkspace::new();
+        let auth = workspace.repository("svc-auth", "feature/login");
+        let portal = workspace.repository("app-portal", "feature/portal");
+        let repositories = [&auth, &portal];
+        for repository in repositories {
+            fs::write(repository.path.join("login.txt"), "login implementation").unwrap();
+        }
+
+        for (operation, extra_arguments) in [
+            ("add", vec!["--all".to_string()]),
+            (
+                "commit",
+                vec!["-m".to_string(), "Fix login validation".to_string()],
+            ),
+        ] {
+            validate_op(operation).unwrap();
+            let arguments = build_args(operation, &extra_arguments);
+            assert!(run_on_repos(&repositories, &arguments, true)
+                .unwrap()
+                .iter()
+                .all(|outcome| outcome.ok));
+        }
+        for repository in repositories {
+            assert_eq!(snapshot(repository).staged, 0);
+            assert!(head_sha(&repository.path).is_none());
+        }
+
+        let outcomes = run_on_repos(&repositories, &["add", "--all"], false).unwrap();
+        assert!(outcomes.iter().all(|outcome| outcome.ok));
+        for repository in repositories {
+            assert_eq!(snapshot(repository).staged, 1);
+            fs::write(
+                repository.path.join("untracked.txt"),
+                "keep outside the commit",
+            )
+            .unwrap();
+        }
+
+        let outcomes = run_on_repos(
+            &repositories,
+            &["commit", "-m", "Fix login validation"],
+            false,
+        )
+        .unwrap();
+        assert!(outcomes.iter().all(|outcome| outcome.ok));
+        for repository in repositories {
+            assert_eq!(
+                commit_subjects(&repository.path, "HEAD", 1),
+                ["Fix login validation"]
+            );
+            let snapshot = snapshot(repository);
+            assert_eq!(snapshot.staged, 0);
+            assert_eq!(snapshot.untracked, 1);
+        }
+
+        assert!(capture(&auth.path, &["checkout", "--detach"]).unwrap().ok());
+        let snapshots = scan(&repositories);
+        assert_eq!(snapshots[0].repo, "svc-auth");
+        assert_eq!(snapshots[0].branch, "(detached)");
+        assert!(snapshots[0].detached);
+        assert_eq!(snapshots[1].repo, "app-portal");
+        assert_eq!(snapshots[1].branch, "feature/portal");
+    }
 }

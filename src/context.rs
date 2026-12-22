@@ -11,8 +11,9 @@ pub struct AppContext {
     /// When true every confirmation resolves to "yes" without prompting.
     pub assume_yes: bool,
     config: RefCell<Option<Config>>,
+    base_config: RefCell<Option<Config>>,
     project_config: Option<ProjectConfig>,
-    project_root: Option<PathBuf>,
+    project_manifest: Option<PathBuf>,
 }
 
 impl AppContext {
@@ -25,17 +26,18 @@ impl AppContext {
         assume_yes: bool,
         project_override: Option<&Path>,
     ) -> Self {
-        let (project_root, project_config) =
+        let (project_manifest, project_config) =
             match project_config::load_from_path_or_cwd(project_override) {
-                Ok(Some((path, cfg))) => (path.parent().map(|p| p.to_path_buf()), Some(cfg)),
+                Ok(Some((path, cfg))) => (Some(path), Some(cfg)),
                 _ => (None, None),
             };
         Self {
             dry_run,
             assume_yes,
             config: RefCell::new(None),
+            base_config: RefCell::new(None),
             project_config,
-            project_root,
+            project_manifest,
         }
     }
 
@@ -44,7 +46,11 @@ impl AppContext {
     }
 
     pub fn project_root(&self) -> Option<&Path> {
-        self.project_root.as_deref()
+        self.project_manifest().and_then(Path::parent)
+    }
+
+    pub fn project_manifest(&self) -> Option<&Path> {
+        self.project_manifest.as_deref()
     }
 
     /// Load (and cache) the config from disk, returning the default if no file exists yet.
@@ -52,9 +58,9 @@ impl AppContext {
         if let Some(c) = self.config.borrow().as_ref() {
             return Ok(c.clone());
         }
-        let mut cfg = Config::load()?;
+        let mut cfg = self.base_config()?;
         if let Some(ref pcfg) = self.project_config {
-            if let Some(ref root) = self.project_root {
+            if let Some(root) = self.project_root() {
                 cfg.apply_project_config(pcfg, root);
             }
         }
@@ -62,8 +68,24 @@ impl AppContext {
         Ok(cfg)
     }
 
+    #[cfg(test)]
     pub fn refresh_config(&self, cfg: Config) {
-        *self.config.borrow_mut() = Some(cfg);
+        *self.base_config.borrow_mut() = Some(cfg);
+        *self.config.borrow_mut() = None;
+    }
+
+    pub fn base_config(&self) -> Result<Config> {
+        if let Some(config) = self.base_config.borrow().as_ref() {
+            return Ok(config.clone());
+        }
+        let config = Config::load()?;
+        *self.base_config.borrow_mut() = Some(config.clone());
+        Ok(config)
+    }
+
+    pub fn invalidate_config(&self) {
+        *self.config.borrow_mut() = None;
+        *self.base_config.borrow_mut() = None;
     }
 
     /// Confirmation that honors `--yes`.

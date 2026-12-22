@@ -22,7 +22,10 @@ pub enum MrOutcome {
     /// MR created (or already open) — carries its URL.
     Ready { url: String, existed: bool },
     /// Branch pushed, but no MR URL came back. `hint` explains what to do.
-    PushedOnly { hint: String, manual_url: Option<String> },
+    PushedOnly {
+        hint: String,
+        manual_url: Option<String>,
+    },
     /// Push itself failed.
     Failed(String),
 }
@@ -81,13 +84,7 @@ pub fn push_and_open_mr(
     classify(cwd, remote, branch, &req.target, &cap)
 }
 
-fn classify(
-    cwd: &Path,
-    remote: &str,
-    branch: &str,
-    target: &str,
-    cap: &Capture,
-) -> MrOutcome {
+fn classify(cwd: &Path, remote: &str, branch: &str, target: &str, cap: &Capture) -> MrOutcome {
     // GitLab writes its remote messages to stderr; be lenient and scan both streams.
     let blob = format!("{}\n{}", cap.stdout, cap.stderr);
 
@@ -275,7 +272,10 @@ pub fn title_from_branch(branch: &str) -> String {
     // the issue, so it must survive the prettifying.
     let (ticket, rest) = split_ticket(tail);
 
-    let words: Vec<&str> = rest.split(['-', '_', '.']).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = rest
+        .split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
     let mut body = words.join(" ");
     if ticket.is_none() {
         body = capitalize(&body);
@@ -295,10 +295,7 @@ pub fn title_from_branch(branch: &str) -> String {
 /// is what keeps `utf-8-encoding` from being read as ticket `utf-8`.
 fn split_ticket(s: &str) -> (Option<&str>, &str) {
     let bytes = s.as_bytes();
-    let letters = bytes
-        .iter()
-        .take_while(|b| b.is_ascii_uppercase())
-        .count();
+    let letters = bytes.iter().take_while(|b| b.is_ascii_uppercase()).count();
     if letters < 2 || bytes.get(letters) != Some(&b'-') {
         return (None, s);
     }
@@ -311,10 +308,17 @@ fn split_ticket(s: &str) -> (Option<&str>, &str) {
     }
     let end = letters + 1 + digits;
     // Only treat it as a ticket when the segment really ends there.
-    if bytes.get(end).map(|b| !matches!(b, b'-' | b'_' | b'.')).unwrap_or(false) {
+    if bytes
+        .get(end)
+        .map(|b| !matches!(b, b'-' | b'_' | b'.'))
+        .unwrap_or(false)
+    {
         return (None, s);
     }
-    (Some(&s[..end]), s[end..].trim_start_matches(['-', '_', '.']))
+    (
+        Some(&s[..end]),
+        s[end..].trim_start_matches(['-', '_', '.']),
+    )
 }
 
 fn capitalize(s: &str) -> String {
@@ -388,7 +392,11 @@ mod tests {
         // git aborts the push outright if they do.
         let desc = "`x` → `dev`\n\n### Cambios\r\n- uno\n- dos\n";
         let flat = one_line(desc);
-        assert!(!flat.contains('\n') && !flat.contains('\r'), "quedó un salto de línea: {:?}", flat);
+        assert!(
+            !flat.contains('\n') && !flat.contains('\r'),
+            "quedó un salto de línea: {:?}",
+            flat
+        );
         assert_eq!(flat, "`x` → `dev` · ### Cambios · - uno · - dos");
     }
 
@@ -405,8 +413,14 @@ mod tests {
 
     #[test]
     fn titles_from_branches() {
-        assert_eq!(title_from_branch("feature/login-refactor"), "Login refactor");
-        assert_eq!(title_from_branch("hotfix/TG-123_fix-auth"), "TG-123 fix auth");
+        assert_eq!(
+            title_from_branch("feature/login-refactor"),
+            "Login refactor"
+        );
+        assert_eq!(
+            title_from_branch("hotfix/TG-123_fix-auth"),
+            "TG-123 fix auth"
+        );
         assert_eq!(title_from_branch("dev"), "Dev");
     }
 

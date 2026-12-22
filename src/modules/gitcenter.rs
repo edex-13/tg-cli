@@ -102,7 +102,10 @@ mod tests {
         let center = GitCenter::new(&[repo("svc-pos")]);
         assert_eq!(center.len(), 1);
         assert_eq!(center.name_of(0), "svc-pos");
-        assert_eq!(center.path_of(0), Some(PathBuf::from(r"C:\missing\svc-pos")));
+        assert_eq!(
+            center.path_of(0),
+            Some(PathBuf::from(r"C:\missing\svc-pos"))
+        );
         assert!(!center.rows.lock().unwrap()[0].scanned);
     }
 

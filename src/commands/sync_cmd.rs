@@ -10,8 +10,14 @@ use colored::*;
 /// Result of syncing one repo, kept so the final summary can be read at a glance.
 enum Outcome {
     UpToDate,
-    Updated { commits: usize, stash_restored: bool },
-    Conflicts { files: Vec<String>, stashed: bool },
+    Updated {
+        commits: usize,
+        stash_restored: bool,
+    },
+    Conflicts {
+        files: Vec<String>,
+        stashed: bool,
+    },
     Skipped(String),
     Failed(String),
 }
@@ -23,10 +29,7 @@ pub fn run(ctx: &AppContext, args: SyncArgs) -> Result<()> {
         return Ok(());
     }
 
-    let source = args
-        .from
-        .clone()
-        .unwrap_or_else(|| cfg.dev_branch.clone());
+    let source = args.from.clone().unwrap_or_else(|| cfg.dev_branch.clone());
     let remote = cfg.remote.clone();
 
     let (repos, scope) = select::resolve_repos_smart(
@@ -39,7 +42,11 @@ pub fn run(ctx: &AppContext, args: SyncArgs) -> Result<()> {
         return Ok(());
     }
 
-    let verb = if args.rebase { "rebase sobre" } else { "merge de" };
+    let verb = if args.rebase {
+        "rebase sobre"
+    } else {
+        "merge de"
+    };
     print::section(&format!(
         "Sync: {} {}/{} → tu rama actual",
         verb, remote, source
@@ -65,14 +72,24 @@ pub fn run(ctx: &AppContext, args: SyncArgs) -> Result<()> {
                 repos.len()
             ));
         }
-        git::fetch_many(&repos, &remote, &source)
+        crate::ui::progress::during("Descargando cambios de los repositorios", || {
+            git::fetch_many(&repos, &remote, &source)
+        })
     };
 
     let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(repos.len());
     for repo in &repos {
         let (branch, outcome) = match fetch_errors.get(&repo.name) {
             Some(err) => (String::new(), Outcome::Failed(err.clone())),
-            None => sync_one(ctx, repo, &remote, &source, &args),
+            None => {
+                let _progress = (!ctx.dry_run).then(|| {
+                    crate::ui::progress::Progress::new(format!(
+                        "Integrando cambios · {}",
+                        repo.name
+                    ))
+                });
+                sync_one(ctx, repo, &remote, &source, &args)
+            }
         };
         report_one(&repo.name, &branch, &outcome);
         results.push((repo.name.clone(), branch, outcome));
@@ -171,7 +188,7 @@ fn sync_one(
         return (branch, Outcome::UpToDate);
     }
 
-    // 2) park local edits out of the way. Doing this explicitly (instead of
+    // 2) stash local edits out of the way. Doing this explicitly (instead of
     //    `--autostash`) keeps a conflict from being tangled with uncommitted work.
     let mut stash_sha: Option<String> = None;
     if snap.dirty() {
@@ -183,7 +200,12 @@ fn sync_one(
         }
         match git::stash_push(&repo.path, &format!("tg-sync {}", branch)) {
             Ok(sha) => stash_sha = sha,
-            Err(e) => return (branch, Outcome::Failed(format!("no pude guardar tus cambios: {}", e))),
+            Err(e) => {
+                return (
+                    branch,
+                    Outcome::Failed(format!("no pude guardar tus cambios: {}", e)),
+                )
+            }
         }
     }
 
@@ -243,8 +265,16 @@ fn report_one(repo: &str, branch: &str, outcome: &Outcome) {
         format!("{} ({})", repo, branch)
     };
     match outcome {
-        Outcome::UpToDate => println!("  {} {} {}", "•".bright_black(), head.bold(), "ya al día".bright_black()),
-        Outcome::Updated { commits, stash_restored } => {
+        Outcome::UpToDate => println!(
+            "  {} {} {}",
+            "•".bright_black(),
+            head.bold(),
+            "ya al día".bright_black()
+        ),
+        Outcome::Updated {
+            commits,
+            stash_restored,
+        } => {
             let msg = if *commits == 0 {
                 "actualizado".to_string()
             } else {
@@ -256,7 +286,12 @@ fn report_one(repo: &str, branch: &str, outcome: &Outcome) {
             }
         }
         Outcome::Conflicts { files, stashed } => {
-            println!("  {} {} {}", "✗".red().bold(), head.bold(), "CONFLICTOS".red().bold());
+            println!(
+                "  {} {} {}",
+                "✗".red().bold(),
+                head.bold(),
+                "CONFLICTOS".red().bold()
+            );
             for f in files.iter().take(10) {
                 print::detail(format!("· {}", f));
             }
@@ -264,11 +299,18 @@ fn report_one(repo: &str, branch: &str, outcome: &Outcome) {
                 print::detail(format!("… y {} más", files.len() - 10));
             }
             if *stashed {
-                print::detail("tus cambios sin commitear quedaron a salvo en el stash (`git stash list`)");
+                print::detail(
+                    "tus cambios sin commitear quedaron a salvo en el stash (`git stash list`)",
+                );
             }
         }
         Outcome::Skipped(why) => {
-            println!("  {} {} {}", "-".yellow().bold(), head.bold(), format!("saltado: {}", why).yellow())
+            println!(
+                "  {} {} {}",
+                "-".yellow().bold(),
+                head.bold(),
+                format!("saltado: {}", why).yellow()
+            )
         }
         Outcome::Failed(e) => {
             println!("  {} {} {}", "✗".red().bold(), head.bold(), e.red())

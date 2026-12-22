@@ -20,15 +20,17 @@ fn cache() -> &'static Mutex<std::collections::HashMap<String, Option<PathBuf>>>
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Resolve candidate in the context of an optional working directory first (for wrappers
-/// like `mvnw.cmd`), then on `PATH` and well-known tool locations.
+/// Prefer project wrappers and package executables over global tools. Angular must
+/// use the CLI installed with the app, just as it does under `npm run`.
 pub fn resolve_in(dir: Option<&Path>, candidates: &[&str]) -> Option<PathBuf> {
     if let Some(d) = dir {
-        for name in candidates {
-            for ext in EXTS {
-                let candidate = d.join(format!("{}{}", name, ext));
-                if candidate.is_file() {
-                    return Some(candidate);
+        for directory in [d.to_path_buf(), d.join("node_modules/.bin")] {
+            for name in candidates {
+                for ext in EXTS {
+                    let candidate = directory.join(format!("{}{}", name, ext));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -104,6 +106,21 @@ pub fn missing_message(candidates: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_package_executable_wins_and_is_rechecked_after_removal() {
+        let workspace = crate::modules::features::tests::TestWorkspace::new();
+        let local_bin = workspace.0.join("node_modules/.bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let executable = local_bin.join("tg-local-tool.cmd");
+        std::fs::write(&executable, "@echo local").unwrap();
+        assert_eq!(
+            resolve_in(Some(&workspace.0), &["tg-local-tool"]),
+            Some(executable.clone())
+        );
+        std::fs::remove_file(&executable).unwrap();
+        assert_eq!(resolve_in(Some(&workspace.0), &["tg-local-tool"]), None);
+    }
 
     #[test]
     fn finds_a_program_that_certainly_exists() {

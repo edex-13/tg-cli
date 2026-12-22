@@ -1,53 +1,5 @@
 use colored::*;
-
-const TG_ART: &str = r#"
-  ████████╗  ██████╗
-  ╚══██╔══╝ ██╔════╝
-     ██║    ██║  ███╗
-     ██║    ██║   ██║
-     ██║    ╚██████╔╝
-     ╚═╝     ╚═════╝
-"#;
-
-const TAGLINE: &str = "TechGrow developer CLI";
-
-/// Greeting shown on startup of the interactive mode.
-/// If `dev_name` is empty we fall back to a generic greeting.
-pub fn greet(dev_name: &str) {
-    // ASCII art — each line cyan+bold for the brand color.
-    for line in TG_ART.lines() {
-        println!("{}", line.bright_cyan().bold());
-    }
-
-    let hello = if dev_name.is_empty() {
-        "¡Hola, dev!".to_string()
-    } else {
-        format!("¡Hola, {}!", dev_name)
-    };
-    println!(
-        "  {}  {}",
-        hello.bright_white().bold(),
-        TAGLINE.bright_black()
-    );
-    println!(
-        "  {}",
-        "Listo para trabajar — escribe lo que quieras hacer ↓".bright_black()
-    );
-    let line = "─".repeat(54);
-    println!("{}", line.bright_black());
-}
-
-/// Compact banner for headless / non-interactive runs.
-pub fn banner() {
-    let line = "─".repeat(54);
-    println!("{}", line.bright_black());
-    println!(
-        "  {}  {}",
-        "tg".bold().bright_cyan(),
-        TAGLINE.bright_white()
-    );
-    println!("{}", line.bright_black());
-}
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn dry_run_banner() {
     println!(
@@ -89,7 +41,10 @@ pub fn step<L: AsRef<str>, D: AsRef<str>>(label: L, detail: D) {
 pub fn section<S: AsRef<str>>(title: S) {
     println!();
     println!("{}", title.as_ref().bright_cyan().bold());
-    println!("{}", "─".repeat(title.as_ref().chars().count()).bright_black());
+    println!(
+        "{}",
+        "─".repeat(title.as_ref().chars().count()).bright_black()
+    );
 }
 
 /// Dim follow-up line with a suggested next command.
@@ -117,7 +72,7 @@ pub fn detail<S: AsRef<str>>(msg: S) {
 /// Pad `s` to `width` visible characters. Callers colorize *after* padding so that
 /// ANSI escapes never corrupt column alignment.
 pub fn pad(s: &str, width: usize) -> String {
-    let len = s.chars().count();
+    let len = s.width();
     if len >= width {
         s.to_string()
     } else {
@@ -125,27 +80,57 @@ pub fn pad(s: &str, width: usize) -> String {
     }
 }
 
-/// Heading used by the parked-work banner — deliberately loud, it is the thing the
-/// developer forgot about.
-pub fn parked_banner(lines: &[String]) {
-    if lines.is_empty() {
-        return;
+/// Fit a terminal cell while preserving both ends of long branch and repository names.
+pub fn fit_cell(value: &str, width: usize) -> String {
+    if value.width() <= width {
+        return pad(value, width);
     }
-    println!();
-    println!(
-        "{} {}",
-        "⏸".bright_yellow().bold(),
-        format!(
-            "Tienes {} trabajo{} pausado{}:",
-            lines.len(),
-            if lines.len() == 1 { "" } else { "s" },
-            if lines.len() == 1 { "" } else { "s" }
-        )
-        .bright_yellow()
-        .bold()
-    );
-    for l in lines {
-        println!("   {} {}", "•".bright_yellow(), l);
+    if width == 0 {
+        return String::new();
     }
-    hint("retómalo con `tg resume`");
+    let prefix_budget = (width - 1) / 2;
+    let suffix_budget = width - 1 - prefix_budget;
+    let mut prefix_width = 0;
+    let prefix: String = value
+        .chars()
+        .take_while(|character| {
+            prefix_width += character.width().unwrap_or(0);
+            prefix_width <= prefix_budget
+        })
+        .collect();
+    let mut suffix_width = 0;
+    let suffix: Vec<char> = value
+        .chars()
+        .rev()
+        .take_while(|character| {
+            suffix_width += character.width().unwrap_or(0);
+            suffix_width <= suffix_budget
+        })
+        .collect();
+    pad(
+        &format!(
+            "{}…{}",
+            prefix,
+            suffix.into_iter().rev().collect::<String>()
+        ),
+        width,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_cells_preserve_both_ends_and_visible_width() {
+        assert_eq!(fit_cell("feature/login", 9), "feat…ogin");
+        assert_eq!(fit_cell("dev", 6), "dev   ");
+        assert_eq!(fit_cell("main", 0), "");
+        assert_eq!(fit_cell("main", 1), "…");
+        for width in 1..20 {
+            assert_eq!(fit_cell("feature/中文服務-cobros", width).width(), width);
+        }
+        assert_eq!(pad("服務", 6).width(), 6);
+        assert_eq!(pad("a\u{301}", 4).width(), 4);
+    }
 }

@@ -1,11 +1,13 @@
 use crate::cli::PrArgs;
 use crate::config::{Config, RepoEntry};
 use crate::context::AppContext;
+use crate::modules::features::{self, Feature, FeatureStore};
 use crate::modules::git::{self, Integration};
 use crate::modules::gitlab::{self, MrOutcome, MrRequest};
 use crate::ui::{print, select};
-use anyhow::Result;
+use anyhow::{anyhow, ensure, Result};
 use colored::*;
+use std::io::IsTerminal;
 
 /// A repo that passed verification and is ready to be published.
 struct Ready<'a> {
@@ -32,17 +34,53 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
         return Ok(());
     }
 
-    let target = args.target.clone().unwrap_or_else(|| cfg.mr_target_branch());
+    let selected_feature = resolve_feature(&cfg, &args)?;
+    let target = args.target.clone().unwrap_or_else(|| {
+        selected_feature
+            .as_ref()
+            .map(|feature| feature.base.clone())
+            .unwrap_or_else(|| cfg.mr_target_branch())
+    });
     let remote = cfg.remote.clone();
 
-    let (repos, scope) = select::resolve_repos_smart(
-        &cfg,
-        &args.scope,
-        "¿De qué repos publicar la merge request?",
-    )?;
+    let feature_repositories = selected_feature
+        .as_ref()
+        .map(|feature| resolve_feature_repositories(ctx, &cfg, feature))
+        .transpose()?;
+    let (repos, scope) = if let Some(repositories) = &feature_repositories {
+        (
+            repositories.iter().collect::<Vec<_>>(),
+            select::Scope::Picked,
+        )
+    } else {
+        select::resolve_repos_smart(
+            &cfg,
+            &args.scope,
+            "¿De qué repos publicar la merge request?",
+        )?
+    };
     if repos.is_empty() {
         print::warn("Ningún repo seleccionado — nada por hacer.");
         return Ok(());
+    }
+    if let Some(feature) = &selected_feature {
+        if ctx.dry_run {
+            for repository in &repos {
+                print::dry_run(format!(
+                    "{}: verificar `{}` contra {}/{}{}",
+                    repository.name,
+                    feature.branch,
+                    remote,
+                    target,
+                    if args.check {
+                        ""
+                    } else {
+                        " y abrir su merge request"
+                    }
+                ));
+            }
+            return Ok(());
+        }
     }
     if scope == select::Scope::Cwd {
         print::info(format!(
@@ -51,11 +89,12 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
         ));
     }
 
+    let snapshots = crate::ui::progress::during("Leyendo ramas y cambios", || git::scan(&repos));
+    print::section("Ramas actuales");
+    crate::commands::status_cmd::render_table(&snapshots, &cfg.dev_branch);
+
     // ── Fase 1: traer `target` y verificar que todo integre limpio ───────────
-    print::section(&format!(
-        "1/2 · Verificando contra {}/{}",
-        remote, target
-    ));
+    print::section(&format!("1/2 · Verificando contra {}/{}", remote, target));
     if args.no_sync {
         print::warn("--no-sync: se omite la verificación contra dev (no recomendado)");
     }
@@ -73,29 +112,40 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
                 repos.len()
             ));
         }
-        git::fetch_many(&repos, &remote, &target)
+        crate::ui::progress::during("Descargando cambios para verificar la MR", || {
+            git::fetch_many(&repos, &remote, &target)
+        })
     };
 
     let mut ready: Vec<Ready> = Vec::new();
     let mut blocked: Vec<Blocked> = Vec::new();
 
-    for repo in &repos {
+    for (repo, snapshot) in repos.iter().zip(&snapshots) {
         if let Some(err) = fetch_errors.get(&repo.name) {
             println!(
                 "  {} {} {}",
                 "✗".red().bold(),
-                repo.name.bold(),
+                format!("{} ({})", repo.name, snapshot.branch).bold(),
                 err.red()
             );
             blocked.push(Blocked {
                 repo: repo.name.clone(),
-                branch: String::new(),
+                branch: snapshot.branch.clone(),
                 reason: err.clone(),
                 conflicts: vec![],
             });
             continue;
         }
-        match verify_one(ctx, repo, &remote, &target, args.no_sync) {
+        match verify_one(
+            ctx,
+            repo,
+            &remote,
+            &target,
+            args.no_sync,
+            selected_feature
+                .as_ref()
+                .map(|feature| feature.branch.as_str()),
+        ) {
             Ok(r) => {
                 println!(
                     "  {} {} {}",
@@ -112,7 +162,11 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
                 ready.push(r);
             }
             Err(b) => {
-                let icon = if b.conflicts.is_empty() { "-".yellow() } else { "✗".red() };
+                let icon = if b.conflicts.is_empty() {
+                    "-".yellow()
+                } else {
+                    "✗".red()
+                };
                 println!(
                     "  {} {} {}",
                     icon.bold(),
@@ -130,7 +184,8 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
         }
     }
 
-    let with_conflicts: Vec<&Blocked> = blocked.iter().filter(|b| !b.conflicts.is_empty()).collect();
+    let with_conflicts: Vec<&Blocked> =
+        blocked.iter().filter(|b| !b.conflicts.is_empty()).collect();
     if !with_conflicts.is_empty() {
         print::section("Conflictos");
         print::error(format!(
@@ -187,7 +242,10 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
     // ── Fase 2: título, push y merge request ────────────────────────────────
     let title = resolve_title(ctx, &args, &ready)?;
 
-    print::section(&format!("2/2 · Publicando {} merge request(s)", ready.len()));
+    print::section(&format!(
+        "2/2 · Publicando {} merge request(s)",
+        ready.len()
+    ));
     let mut outcomes: Vec<(String, MrOutcome)> = Vec::new();
 
     for r in &ready {
@@ -205,14 +263,23 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
         };
 
         print::info(format!("{} → push + MR…", r.repo.name.bold()));
-        let outcome = gitlab::push_and_open_mr(&r.repo.path, &remote, &r.branch, &req, ctx.dry_run);
+        let outcome = {
+            let _progress = (!ctx.dry_run).then(|| {
+                crate::ui::progress::Progress::new(format!("Publicando MR · {}", r.repo.name))
+            });
+            gitlab::push_and_open_mr(&r.repo.path, &remote, &r.branch, &req, ctx.dry_run)
+        };
         report_mr(&r.repo.name, &outcome);
         outcomes.push((r.repo.name.clone(), outcome));
     }
 
     summarize(&outcomes, &blocked, &title, &target, &cfg);
 
-    let mut eq = format!("tg pr {}", select::scope_flags(&cfg, &repos));
+    let mut eq = if let Some(feature) = &selected_feature {
+        format!("tg pr --feature {}", select::quote(&feature.branch))
+    } else {
+        format!("tg pr {}", select::scope_flags(&cfg, &repos))
+    };
     eq.push_str(&format!(" --title {}", select::quote(&title)));
     if args.target.is_some() {
         eq.push_str(&format!(" --target {}", target));
@@ -224,6 +291,176 @@ pub fn run(ctx: &AppContext, args: PrArgs) -> Result<()> {
     Ok(())
 }
 
+fn resolve_feature(config: &Config, arguments: &PrArgs) -> Result<Option<Feature>> {
+    if arguments.feature.is_none()
+        && (arguments.scope.is_explicit() || !std::io::stdin().is_terminal())
+    {
+        return Ok(None);
+    }
+    let store = FeatureStore::load()?;
+    if let Some(name) = arguments.feature.as_deref() {
+        return Ok(Some(store.find(config, name)?.clone()));
+    }
+    let features = store.available(config);
+    if features.is_empty() {
+        return Ok(None);
+    }
+    let mut options: Vec<String> = features
+        .iter()
+        .map(|feature| crate::commands::flow_cmd::feature_label(feature))
+        .collect();
+    const REPOSITORIES: &str = "Elegir repositorios directamente…";
+    options.push(REPOSITORIES.into());
+    let selected = select::pick_one("¿Qué feature publicas?", options.clone())?;
+    if selected == REPOSITORIES {
+        return Ok(None);
+    }
+    let index = options
+        .iter()
+        .position(|option| option == &selected)
+        .ok_or_else(|| anyhow!("feature seleccionada no disponible"))?;
+    Ok(Some(features[index].clone()))
+}
+
+fn resolve_feature_repositories(
+    ctx: &AppContext,
+    config: &Config,
+    selected_feature: &Feature,
+) -> Result<Vec<RepoEntry>> {
+    let mut feature = selected_feature.clone();
+    let progress = crate::ui::progress::during("Buscando repos usados en la feature", || {
+        features::inspect(config, &feature)
+    });
+    if features::discover(&mut feature, &progress) && !ctx.dry_run {
+        let mut store = FeatureStore::load()?;
+        store.upsert(feature.clone());
+        store.save()?;
+    }
+    crate::commands::flow_cmd::show_progress(&feature, &progress);
+    let errors: Vec<_> = progress
+        .repositories
+        .iter()
+        .filter(|repository| repository.error.is_some())
+        .map(|repository| repository.repository.name.as_str())
+        .collect();
+    ensure!(
+        errors.is_empty(),
+        "no se puede verificar la feature en: {}. Revisa `tg flow status --feature {}`",
+        errors.join(", "),
+        feature.branch
+    );
+    let used: Vec<_> = progress
+        .repositories
+        .iter()
+        .filter(|repository| repository.has_work(&feature.branch))
+        .collect();
+    for repository in &used {
+        ensure!(
+            repository.snapshot.branch == feature.branch || !repository.snapshot.dirty(),
+            "{} tiene cambios en `{}`; guárdalos antes de cambiar a `{}`",
+            repository.repository.name,
+            repository.snapshot.branch,
+            feature.branch
+        );
+        ensure!(
+            !repository.snapshot.detached,
+            "{} tiene HEAD separado; cambia a `{}` antes de publicar",
+            repository.repository.name,
+            feature.branch
+        );
+    }
+    if !ctx.dry_run {
+        for repository in &used {
+            if repository.snapshot.branch != feature.branch {
+                print::info(format!(
+                    "{}: cambiando a {}",
+                    repository.repository.name, feature.branch
+                ));
+                ensure!(
+                    git::run_one(
+                        &repository.repository.path,
+                        &["switch", "--", &feature.branch],
+                        false
+                    )?,
+                    "no se pudo cambiar de rama en {}",
+                    repository.repository.name
+                );
+            }
+        }
+    }
+    Ok(used
+        .into_iter()
+        .map(|repository| repository.repository.clone())
+        .collect())
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+    use crate::modules::features::tests::{commit, run, start, TestWorkspace};
+
+    #[test]
+    fn feature_scope_skips_unused_repos_and_switches_only_clean_used_branches() {
+        let workspace = TestWorkspace::new();
+        let used = workspace.repository("used");
+        let unused = workspace.repository("unused");
+        let config = workspace.config(&[used.clone(), unused.clone()]);
+        let mut feature = Feature::new(&config, "feature/login", "dev");
+        feature.track(start(&used, &feature));
+        feature.track(start(&unused, &feature));
+        std::fs::write(used.path.join("tracked.txt"), "login\n").unwrap();
+        commit(&used, "Login");
+        run(&used, &["switch", "dev"]);
+        run(&unused, &["switch", "dev"]);
+        let context = AppContext::new(false, true);
+        let repositories = resolve_feature_repositories(&context, &config, &feature).unwrap();
+        assert_eq!(repositories.len(), 1);
+        assert_eq!(repositories[0].name, "used");
+        assert_eq!(git::snapshot(&used).branch, feature.branch);
+        assert_eq!(git::snapshot(&unused).branch, "dev");
+    }
+
+    #[test]
+    fn feature_scope_checks_all_worktrees_before_changing_any_branch() {
+        let workspace = TestWorkspace::new();
+        let first = workspace.repository("first");
+        let second = workspace.repository("second");
+        let config = workspace.config(&[first.clone(), second.clone()]);
+        let mut feature = Feature::new(&config, "feature/login", "dev");
+        for repository in [&first, &second] {
+            feature.track(start(repository, &feature));
+            std::fs::write(repository.path.join("tracked.txt"), "login\n").unwrap();
+            commit(repository, "Login");
+            run(repository, &["switch", "dev"]);
+        }
+        std::fs::write(second.path.join("tracked.txt"), "unrelated dirty work\n").unwrap();
+        let context = AppContext::new(false, true);
+        assert!(resolve_feature_repositories(&context, &config, &feature).is_err());
+        assert_eq!(git::snapshot(&first).branch, "dev");
+        assert_eq!(git::snapshot(&second).branch, "dev");
+    }
+
+    #[test]
+    fn feature_scope_dry_run_never_switches_branches() {
+        let workspace = TestWorkspace::new();
+        let repository = workspace.repository("service");
+        let config = workspace.config(&[repository.clone()]);
+        let mut feature = Feature::new(&config, "feature/login", "dev");
+        feature.track(start(&repository, &feature));
+        std::fs::write(repository.path.join("tracked.txt"), "login\n").unwrap();
+        commit(&repository, "Login");
+        run(&repository, &["switch", "dev"]);
+        let context = AppContext::new(true, true);
+        assert_eq!(
+            resolve_feature_repositories(&context, &config, &feature)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(git::snapshot(&repository).branch, "dev");
+    }
+}
+
 /// Bring `target` into the repo's branch and confirm the result is publishable.
 fn verify_one<'a>(
     ctx: &AppContext,
@@ -231,6 +468,7 @@ fn verify_one<'a>(
     remote: &str,
     target: &str,
     no_sync: bool,
+    expected_branch: Option<&str>,
 ) -> std::result::Result<Ready<'a>, Blocked> {
     let snap = git::snapshot(repo);
     let branch = snap.branch.clone();
@@ -245,7 +483,19 @@ fn verify_one<'a>(
         return Err(block(e, vec![]));
     }
     if snap.detached {
-        return Err(block("HEAD desacoplado — cambia a una rama primero", vec![]));
+        return Err(block(
+            "HEAD desacoplado — cambia a una rama primero",
+            vec![],
+        ));
+    }
+    if expected_branch.is_some_and(|expected| expected != branch) {
+        return Err(block(
+            &format!(
+                "la rama cambió durante la operación; se esperaba `{}`",
+                expected_branch.unwrap_or_default()
+            ),
+            vec![],
+        ));
     }
     if snap.branch == target {
         return Err(block(
@@ -259,12 +509,11 @@ fn verify_one<'a>(
             git::conflicted_files(&repo.path),
         ));
     }
-    // `git commit` is deliberately outside this CLI's remit, so uncommitted work is
-    // a hard stop rather than something we guess at.
+    // Publishing requires an explicit commit; never stage or commit local work here.
     if snap.tracked_changes() > 0 {
         return Err(block(
             &format!(
-                "{} archivo(s) sin commitear — haz commit primero (o `tg park`)",
+                "{} archivo(s) sin commitear — prepara los cambios y haz commit primero",
                 snap.tracked_changes()
             ),
             vec![],
@@ -301,7 +550,10 @@ fn verify_one<'a>(
     let commits = git::commit_subjects(&repo.path, &format!("{}..HEAD", target_ref), 50);
     if commits.is_empty() {
         return Err(block(
-            &format!("sin commits nuevos respecto a `{}` — nada que publicar", target),
+            &format!(
+                "sin commits nuevos respecto a `{}` — nada que publicar",
+                target
+            ),
             vec![],
         ));
     }
@@ -332,7 +584,12 @@ fn resolve_title(ctx: &AppContext, args: &PrArgs, ready: &[Ready]) -> Result<Str
 fn build_description(commits: &[String], branch: &str, target: &str) -> String {
     const MAX: usize = 12;
     let shown: Vec<&str> = commits.iter().take(MAX).map(String::as_str).collect();
-    let mut d = format!("`{}` → `{}`. Cambios: {}", branch, target, shown.join(" · "));
+    let mut d = format!(
+        "`{}` → `{}`. Cambios: {}",
+        branch,
+        target,
+        shown.join(" · ")
+    );
     if commits.len() > MAX {
         d.push_str(&format!(" · … y {} commit(s) más", commits.len() - MAX));
     }
@@ -346,12 +603,21 @@ fn build_description(commits: &[String], branch: &str, target: &str) -> String {
 fn report_mr(repo: &str, outcome: &MrOutcome) {
     match outcome {
         MrOutcome::Ready { url, existed } => {
-            let tag = if *existed { "MR ya abierta" } else { "MR creada" };
+            let tag = if *existed {
+                "MR ya abierta"
+            } else {
+                "MR creada"
+            };
             println!("  {} {} {}", "✓".green().bold(), repo.bold(), tag.green());
             println!("    {}", url.bright_cyan().underline());
         }
         MrOutcome::PushedOnly { hint, manual_url } => {
-            println!("  {} {} {}", "!".yellow().bold(), repo.bold(), hint.yellow());
+            println!(
+                "  {} {} {}",
+                "!".yellow().bold(),
+                repo.bold(),
+                hint.yellow()
+            );
             if let Some(u) = manual_url {
                 println!("    {}", u.bright_cyan().underline());
             }

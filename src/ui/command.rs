@@ -15,9 +15,7 @@ fn root_command() -> Command {
 
 /// Commands that can run inside the control centre. `up` is excluded because it
 /// would create a second supervisor and a second dashboard inside the first one.
-const DASHBOARD_COMMANDS: &[&str] = &[
-    "config", "git", "status", "sync", "pr", "park", "parked", "resume", "flow", "env",
-];
+const DASHBOARD_COMMANDS: &[&str] = &["config", "git", "status", "sync", "pr", "flow"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
@@ -61,9 +59,10 @@ pub fn parse(input: &str) -> Result<Vec<String>> {
     let canonical = canonical_command(command);
     if canonical == "up" {
         let up_arguments = &arguments[command_index + 1..];
-        if up_arguments.len() == 1
-            && (up_arguments[0].eq_ignore_ascii_case("tenant")
-                || up_arguments[0].eq_ignore_ascii_case("bom"))
+        if up_arguments
+            .first()
+            .is_some_and(|service| service.eq_ignore_ascii_case("tenant"))
+            || (up_arguments.len() == 1 && up_arguments[0].eq_ignore_ascii_case("bom"))
         {
             return Ok(arguments);
         }
@@ -105,7 +104,9 @@ pub fn complete(input: &str) -> Vec<Completion> {
             comps.push(Completion {
                 value: "tenant".into(),
                 label: "tenant".into(),
-                description: "ejecutar migraciones/init en el panel".into(),
+                description:
+                    "recrear y migrar la base · usa --yes y añade --seed para cargar el backup"
+                        .into(),
             });
         }
         if "bom".starts_with(&prefix.to_ascii_lowercase()) {
@@ -140,7 +141,13 @@ pub fn complete(input: &str) -> Vec<Completion> {
 
     completions.sort_by_key(|completion| completion.label.to_ascii_lowercase());
     completions.dedup_by(|left, right| left.value == right.value);
-    completions.truncate(10);
+    // Keep every git operation discoverable as the allowlist grows.
+    let limit = if path.len() == 1 && path[0] == "git" {
+        crate::modules::git::ALLOWED_OPS.len().max(10)
+    } else {
+        10
+    };
+    completions.truncate(limit);
     completions
 }
 
@@ -219,9 +226,6 @@ fn canonical_command(command: &str) -> String {
         "st" => "status",
         "sy" => "sync",
         "mr" => "pr",
-        "pk" | "pause" => "park",
-        "paused" => "parked",
-        "re" | "unpark" => "resume",
         "u" => "up",
         other => other,
     }
@@ -254,10 +258,7 @@ fn subcommand_completions(command: &clap::Command, prefix: &str) -> Vec<Completi
 
 fn positional_completions(path: &[String], prefix: &str) -> Vec<Completion> {
     let values: &[&str] = if path.len() == 1 && path[0] == "git" {
-        &[
-            "status", "pull", "fetch", "push", "stash", "checkout", "switch", "branch", "log",
-            "diff", "merge",
-        ]
+        crate::modules::git::ALLOWED_OPS
     } else {
         &[]
     };
@@ -309,6 +310,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_config_sections_are_available_alongside_general_config() {
+        assert!(Cli::try_parse_from(["tg", "config"]).is_ok());
+        for section in [
+            "repos", "git", "tenant", "memoria", "frontend", "tareas", "proyecto",
+        ] {
+            assert!(Cli::try_parse_from(["tg", "config", section]).is_ok());
+            assert!(complete("config ").iter().any(|item| item.value == section));
+        }
+        assert!(Cli::try_parse_from(["tg", "config", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn backup_selects_a_tenant_database_and_conflicts_with_build() {
+        assert!(Cli::try_parse_from(["tg", "up", "tenant", "--migrate-only"]).is_ok());
+        assert!(Cli::try_parse_from(["tg", "up", "tenant", "--migrate-only", "--tenant"]).is_err());
+        assert!(Cli::try_parse_from(["tg", "up", "tenant", "--backup", "datos.tar"]).is_ok());
+        assert!(Cli::try_parse_from(["tg", "up", "--build", "--backup", "datos.tar"]).is_err());
+        assert!(Cli::try_parse_from([
+            "tg",
+            "up",
+            "tenant",
+            "--backup-url",
+            "https://ejemplo.com/datos.tar",
+            "--backup-container",
+            "mi-postgres",
+            "--backup-database",
+            "techgrow_local",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "tg",
+            "up",
+            "tenant",
+            "--backup",
+            "datos.tar",
+            "--backup-url",
+            "https://ejemplo.com/datos.tar",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "tg",
+            "up",
+            "--tenant",
+            "--backup",
+            "datos.tar",
+            "--backup-database",
+            "postgres"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "tg",
+            "up",
+            "tenant",
+            "--no-seed",
+            "--backup-database",
+            "techgrow"
+        ])
+        .is_ok());
+        assert!(parse("up --tenant --backup datos.tar").is_err());
+    }
+
+    #[test]
+    fn feature_commands_parse_and_complete_without_mixing_repo_scopes() {
+        assert!(Cli::try_parse_from(["tg", "pr", "--feature", "checkout"]).is_ok());
+        assert!(Cli::try_parse_from(["tg", "pr", "--feature", "checkout", "--all"]).is_err());
+        assert!(Cli::try_parse_from([
+            "tg",
+            "flow",
+            "add",
+            "--feature",
+            "checkout",
+            "--repos",
+            "auth,bff"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["tg", "flow", "status", "--feature", "checkout"]).is_ok());
+        assert!(Cli::try_parse_from(["tg", "flow", "finish", "--feature", "checkout"]).is_ok());
+        assert!(complete("pr --f")
+            .iter()
+            .any(|completion| completion.value == "--feature"));
+        assert!(complete("flow ")
+            .iter()
+            .any(|completion| completion.value == "add"));
+    }
+
+    #[test]
+    fn removed_commands_are_absent_from_parser_help_and_completion() {
+        for command in [
+            "park", "parked", "resume", "pk", "pause", "paused", "re", "unpark", "env",
+        ] {
+            assert!(Cli::try_parse_from(["tg", command]).is_err());
+            assert!(parse(command).is_err());
+            assert!(!complete("")
+                .iter()
+                .any(|completion| completion.value == command));
+        }
+        assert!(Cli::try_parse_from(["tg", "status", "--all", "--last"]).is_err());
+        assert!(Cli::try_parse_from(["tg", "up", "--core", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["tg", "up", "--max-heap", "0"]).is_err());
+    }
+
+    #[test]
     fn accepts_a_command_with_or_without_the_program_name() {
         assert_eq!(parse("status --all").unwrap(), ["status", "--all"]);
         assert_eq!(parse("tg status --all").unwrap(), ["status", "--all"]);
@@ -327,6 +430,7 @@ mod tests {
     #[test]
     fn allows_only_tenant_and_bom_as_embedded_up_commands() {
         assert_eq!(parse("up tenant").unwrap(), ["up", "tenant"]);
+        assert_eq!(parse("up tenant --yes").unwrap(), ["up", "tenant", "--yes"]);
         assert_eq!(parse("up bom").unwrap(), ["up", "bom"]);
         assert!(parse("up --all").is_err());
         assert!(complete("up ").iter().any(|item| item.value == "tenant"));
@@ -344,6 +448,8 @@ mod tests {
         assert!(complete("st").iter().any(|item| item.value == "status"));
         assert!(complete("git ").iter().any(|item| item.value == "status"));
         assert!(complete("git ").iter().any(|item| item.value == "merge"));
+        assert!(complete("git a").iter().any(|item| item.value == "add"));
+        assert!(complete("git c").iter().any(|item| item.value == "commit"));
         assert!(complete("status --")
             .iter()
             .any(|item| item.value == "--all"));

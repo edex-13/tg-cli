@@ -56,7 +56,7 @@ fn probe_http(port: u16, path: &str) -> Probe {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-    // HTTP/1.0 so the server closes the connection itself and the read ends cleanly.
+    // Read only the status line: readiness does not depend on the body or EOF.
     let request = format!(
         "GET {} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         path, port
@@ -65,31 +65,33 @@ fn probe_http(port: u16, path: &str) -> Probe {
         return Probe::NotReady;
     }
 
+    let deadline = Instant::now() + IO_TIMEOUT;
     let mut buf = Vec::with_capacity(1024);
-    // Cap the read: a health payload is tiny and a chatty endpoint must not stall us.
     let mut chunk = [0u8; 1024];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Probe::NotReady;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return Probe::NotReady,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 8192 {
-                    break;
+                if let Some(line_end) = buf.iter().position(|byte| *byte == b'\n') {
+                    let status_line = String::from_utf8_lossy(&buf[..line_end]);
+                    let mut fields = status_line.split_whitespace();
+                    return match (fields.next(), fields.next()) {
+                        (Some("HTTP/1.0" | "HTTP/1.1"), Some("200")) => Probe::Up,
+                        _ => Probe::NotReady,
+                    };
+                }
+                if buf.len() >= 8192 {
+                    return Probe::NotReady;
                 }
             }
-            Err(_) => break,
+            Err(_) => return Probe::NotReady,
         }
-    }
-
-    let text = String::from_utf8_lossy(&buf);
-    let first_line = text.lines().next().unwrap_or("");
-    if first_line.contains(" 200") {
-        Probe::Up
-    } else if text.is_empty() {
-        Probe::NotReady
-    } else {
-        // 503 from actuator means "listening, dependencies still down".
-        Probe::NotReady
     }
 }
 
@@ -182,6 +184,50 @@ mod tests {
     }
 
     #[test]
+    fn readiness_does_not_wait_for_body_or_connection_close() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release, finished) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            connection.read(&mut request).unwrap();
+            connection.write_all(b"HTTP/1.1 2").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            connection
+                .write_all(b"00 OK\r\nContent-Length: 1000\r\n\r\n")
+                .unwrap();
+            let _ = finished.recv_timeout(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        let result = probe(port);
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(result, Probe::Up);
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "readiness waited for body: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_success_status() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            connection.read(&mut request).unwrap();
+            connection
+                .write_all(b"HTTP/1.1 2000 Invalid\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(probe(port), Probe::NotReady);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn recognizes_a_200_response() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -215,9 +261,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"DOWN\"}",
-                );
+                let _ = stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"DOWN\"}");
             }
         });
         std::thread::sleep(Duration::from_millis(50));

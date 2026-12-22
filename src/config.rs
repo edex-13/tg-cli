@@ -83,6 +83,73 @@ pub struct Config {
     /// across thirteen JVMs.
     #[serde(default = "default_heap")]
     pub heap: IndexMap<String, HeapLimits>,
+
+    #[serde(default)]
+    pub database: DatabaseConfig,
+
+    #[serde(default)]
+    pub active_project: Option<PathBuf>,
+
+    #[serde(default)]
+    pub projects: IndexMap<String, ProjectProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectProfile {
+    pub manifest: PathBuf,
+    #[serde(default)]
+    pub database: Option<DatabaseConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DatabaseConfig {
+    pub container: String,
+    pub username: String,
+    pub password: String,
+    pub port: u16,
+    pub seed_file: Option<PathBuf>,
+    pub backup_database: String,
+    pub master_database: Option<String>,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            container: "postgres-db".into(),
+            username: "postgres".into(),
+            password: "123".into(),
+            port: 5432,
+            seed_file: None,
+            backup_database: "techgrow".into(),
+            master_database: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DatabaseConfig")
+            .field("container", &self.container)
+            .field("username", &self.username)
+            .field("password", &"[oculta]")
+            .field("port", &self.port)
+            .field("seed_file", &self.seed_file)
+            .field("backup_database", &self.backup_database)
+            .field("master_database", &self.master_database)
+            .finish()
+    }
+}
+
+impl DatabaseConfig {
+    pub fn tenant_database(&self) -> &str {
+        match self.backup_database.as_str() {
+            // Previous SQL seeds used the master database as their entry point.
+            "techgrow_gastro_db" => "techgrow",
+            database => database,
+        }
+    }
 }
 
 /// JVM heap limits in megabytes.
@@ -97,6 +164,15 @@ impl HeapLimits {
         max_mb: 512,
         min_mb: 256,
     };
+
+    pub fn validate(self) -> Result<()> {
+        anyhow::ensure!(
+            self.max_mb > 0 && self.min_mb > 0,
+            "Xms y Xmx deben ser mayores que cero"
+        );
+        anyhow::ensure!(self.min_mb <= self.max_mb, "Xms no puede superar a Xmx");
+        Ok(())
+    }
 }
 
 /// Starting point, not gospel: the infrastructure services are given less because they
@@ -169,7 +245,7 @@ fn default_front_serve() -> String {
 }
 
 fn default_front_build() -> String {
-    "ng build".to_string()
+    "ng build --configuration development".to_string()
 }
 
 fn default_storybook_serve() -> String {
@@ -227,6 +303,9 @@ impl Default for Config {
             storybook_serve: default_storybook_serve(),
             tasks: default_tasks(),
             heap: default_heap(),
+            database: DatabaseConfig::default(),
+            active_project: None,
+            projects: IndexMap::new(),
         }
     }
 }
@@ -522,9 +601,7 @@ impl Config {
             }
         }
 
-        if !project_repos.is_empty() {
-            self.repos = project_repos;
-        }
+        self.repos = project_repos;
     }
 
     pub fn repo_by_name(&self, name: &str) -> Option<&RepoEntry> {
